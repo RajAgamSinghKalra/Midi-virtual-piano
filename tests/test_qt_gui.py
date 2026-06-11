@@ -631,7 +631,8 @@ class QtGuiSmokeTests(unittest.TestCase):
 
         saved = data_dir / "songs" / "converted" / "Saved Download.json"
         self.assertTrue(saved.exists())
-        self.assertIn(saved, self.window._saved_song_paths())
+        saved_paths = [path.resolve() for path in self.window._saved_song_paths()]
+        self.assertIn(saved.resolve(), saved_paths)
 
         self.window.close()
         self.window = gui.App(start_hotkeys=False, persist_on_close=False)
@@ -641,7 +642,7 @@ class QtGuiSmokeTests(unittest.TestCase):
             Path(self.window.library_table.item(row, 0).data(Qt.UserRole))
             for row in range(self.window.library_table.rowCount())
         ]
-        self.assertIn(saved, library_paths)
+        self.assertIn(saved.resolve(), [path.resolve() for path in library_paths])
 
     def test_storage_setting_creates_and_changes_song_library_folder(self):
         tmp = tempfile.TemporaryDirectory()
