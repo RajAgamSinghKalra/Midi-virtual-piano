@@ -1,0 +1,68 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+  id-token: write
+  attestations: write
+
+jobs:
+  build-release:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: "pip"
+
+      - name: Dependency audit artifact
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install pip-audit
+          New-Item -ItemType Directory -Force build
+          python -m pip_audit -r requirements.txt -f json -o build/pip-audit.json
+
+      - name: Build release
+        shell: pwsh
+        env:
+          VP_AUTOPLAYER_SIGN_PFX_BASE64: ${{ secrets.VP_AUTOPLAYER_SIGN_PFX_BASE64 }}
+          VP_AUTOPLAYER_SIGN_PFX_PASSWORD: ${{ secrets.VP_AUTOPLAYER_SIGN_PFX_PASSWORD }}
+          VP_AUTOPLAYER_TIMESTAMP_URL: ${{ vars.VP_AUTOPLAYER_TIMESTAMP_URL }}
+        run: .\scripts\build_release.ps1
+
+      - name: Report Authenticode signature
+        shell: pwsh
+        run: |
+          $signature = Get-AuthenticodeSignature -LiteralPath build\release\Midi-virtual-piano\MidiVirtualPiano.exe
+          if ($signature.Status -eq "Valid") {
+            Write-Host "Release executable is signed: $($signature.SignerCertificate.Subject)"
+          } else {
+            Write-Warning "Unsigned development build: $($signature.Status) $($signature.StatusMessage)"
+          }
+
+      - name: Attest release artifacts
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: |
+            build/Midi-virtual-piano-release.zip
+            build/SHA256SUMS.txt
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          body: |
+            Unsigned development build.
+
+            This build is produced from the tagged source and includes `SHA256SUMS.txt`, but it is not Authenticode-signed. Keyboard automation apps and unsigned PyInstaller builds may trigger antivirus heuristics. See `SECURITY.md` and `docs/FALSE_POSITIVE_GUIDE.md`.
+
+            Only download/import MIDI files you have rights to use. Roblox experiences may have rules about macros or autoplayers; users are responsible for following the rules of the specific experience.
+          files: |
+            build/Midi-virtual-piano-release.zip
+            build/SHA256SUMS.txt
+            build/pip-audit.json

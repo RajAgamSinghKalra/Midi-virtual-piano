@@ -1,0 +1,71 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  test-and-audit:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: "pip"
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -r requirements.txt
+          python -m pip install pip-audit bandit detect-secrets
+          New-Item -ItemType Directory -Force build
+
+      - name: Unit tests
+        env:
+          QT_QPA_PLATFORM: offscreen
+          VP_AUTOPLAYER_DISABLE_HOTKEYS: "1"
+          VP_AUTOPLAYER_DATA_DIR: ${{ runner.temp }}\midi-virtual-piano-ci
+        run: python -m unittest discover -s tests
+
+      - name: Dependency audit
+        run: python -m pip_audit -r requirements.txt -f json -o build/pip-audit.json
+
+      - name: Static security scan
+        run: python -m bandit -r . -x tests,build -f json -o build/bandit.json
+
+      - name: Secret scan
+        run: detect-secrets scan --all-files > build/detect-secrets.json
+
+      - name: Upload audit reports
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: security-audit-reports
+          path: |
+            build/pip-audit.json
+            build/bandit.json
+            build/detect-secrets.json
+
+  build-smoke:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: "pip"
+
+      - name: Build release
+        shell: pwsh
+        run: .\scripts\build_release.ps1
+
+      - name: Upload build artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: Midi-virtual-piano-release
+          path: |
+            build/Midi-virtual-piano-release.zip
+            build/SHA256SUMS.txt
