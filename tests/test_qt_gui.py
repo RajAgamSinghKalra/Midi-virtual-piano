@@ -637,7 +637,8 @@ class QtGuiSmokeTests(unittest.TestCase):
         self.window.close()
         self.window = gui.App(start_hotkeys=False, persist_on_close=False)
 
-        self.assertIn(saved, self.window._saved_song_paths())
+        saved_paths = [path.resolve() for path in self.window._saved_song_paths()]
+        self.assertIn(saved.resolve(), saved_paths)
         library_paths = [
             Path(self.window.library_table.item(row, 0).data(Qt.UserRole))
             for row in range(self.window.library_table.rowCount())
