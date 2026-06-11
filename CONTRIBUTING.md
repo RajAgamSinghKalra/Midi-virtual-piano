@@ -1,4 +1,4 @@
-# Contributing to VP Autoplayer
+# Contributing to Midi Virtual Piano
 
 Thanks for your interest! To contribute:
 
@@ -11,7 +11,9 @@ Thanks for your interest! To contribute:
 
 ### Coding Guidelines
 - Keep the UI simple and clean
-- Stick with Python 3.9+ compatible syntax
+- Use Python 3.11 for development and release builds
 - Test your changes before opening a PR
+- Do not add telemetry, auto-update code, arbitrary command execution, credential collection, DRM/paywall bypassing, or hidden network behavior
+- Keep keyboard automation, downloads, and file deletion bounded by the existing security checks
 
 Have fun!
