@@ -1,0 +1,6 @@
+mido
+pywin32; platform_system == "Windows"
+requests
+beautifulsoup4
+PySide6
+pyinstaller

@@ -10,19 +10,67 @@ from dataclasses import dataclass, asdict, field
 from pathlib import Path
 from queue import Queue
 from typing import Dict, List, Optional, Tuple
-import json, threading, time, sys, math, random
+import json, threading, time, sys, math, random, os
 
 import win32gui
-from pynput.keyboard import Controller, Key
+import input_backend
+from storage_utils import atomic_write_json, atomic_write_text
 
 __all__ = [
     "CFG", "save_cfg", "windows", "Player",
-    "press", "release", "SHIFT_MAP",
+    "key_base", "press", "release", "release_all", "SHIFT_MAP",
     "read_sheet_meta", "write_sheet_meta",              # ← new helpers
 ]
 
 # ───────── constants ────────────────────────────────────────────────
-DATA_FILE = Path(__file__).with_name("vp_autoplayer.json")
+APP_DIR = Path(sys.executable).resolve().parent if getattr(sys, "frozen", False) else Path(__file__).resolve().parent
+APP_DATA_FOLDER_NAME = "Midi-virtual-piano"
+LEGACY_APP_DATA_FOLDER_NAME = "VP-Autoplayer"
+
+def _default_user_data_dir() -> Path:
+    override = os.environ.get("VP_AUTOPLAYER_DATA_DIR")
+    if override:
+        return Path(override)
+    if getattr(sys, "frozen", False):
+        base = os.environ.get("LOCALAPPDATA") or os.environ.get("APPDATA")
+        if base:
+            return Path(base) / APP_DATA_FOLDER_NAME
+        return Path.home() / "AppData" / "Local" / APP_DATA_FOLDER_NAME
+    return APP_DIR
+
+USER_DATA_DIR = _default_user_data_dir()
+DATA_FILE = USER_DATA_DIR / "vp_autoplayer.json"
+LEGACY_DATA_FILE = APP_DIR / "vp_autoplayer.json"
+
+def _legacy_user_data_file() -> Path | None:
+    if not getattr(sys, "frozen", False):
+        return None
+    base = os.environ.get("LOCALAPPDATA") or os.environ.get("APPDATA")
+    if not base:
+        return None
+    return Path(base) / LEGACY_APP_DATA_FOLDER_NAME / "vp_autoplayer.json"
+
+def default_song_library_dir() -> Path:
+    return USER_DATA_DIR / "songs"
+
+def song_library_dir() -> Path:
+    configured = getattr(CFG, "song_library_folder", None) if "CFG" in globals() else None
+    root = Path(configured) if configured else default_song_library_dir()
+    root.mkdir(parents=True, exist_ok=True)
+    return root
+
+def converted_songs_dir() -> Path:
+    path = song_library_dir() / "converted"
+    path.mkdir(parents=True, exist_ok=True)
+    return path
+
+def imported_songs_dir() -> Path:
+    path = song_library_dir() / "imported"
+    path.mkdir(parents=True, exist_ok=True)
+    return path
+
+def bundled_converted_songs_dir() -> Path:
+    return APP_DIR / "songs" / "converted"
 
 SHIFT_MAP: Dict[str, str] = {
     "!": "1", "@": "2", "#": "3", "$": "4", "%": "5", "^": "6",
@@ -43,8 +91,6 @@ NEIGHBOURS: Dict[str, List[str]] = {
     "p":["o","l"]
 }
 
-KB = Controller()
-
 # ───────── per-sheet #META helpers (NEW) ────────────────────────────
 def read_sheet_meta(path: Path) -> dict:
     """
@@ -60,7 +106,7 @@ def read_sheet_meta(path: Path) -> dict:
                     return json.loads(line.split(None, 1)[1])
                 break
     except Exception:
-        pass
+        return {}
     return {}
 
 def write_sheet_meta(
@@ -86,14 +132,16 @@ def write_sheet_meta(
         else:
             lines.insert(0, header)
 
-        path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+        atomic_write_text(path, "\n".join(lines) + "\n", encoding="utf-8")
     except Exception as exc:
         print("⚠ meta write:", exc, file=sys.stderr)
 # ───────── persistent config ────────────────────────────────────────
 @dataclass
 class Config:
-    folder: Path = Path.cwd()
+    folder: Path = APP_DIR / "Sheets"
     sheet:  Path | None = None
+    mapping_path: Path = APP_DIR / "mappings" / "default_virtual_piano.json"
+    converted_song: Path | None = None
     bpm: int = 120
     subdiv: float = 4.0                     # may be fractional
     human: float = .30
@@ -101,43 +149,93 @@ class Config:
     toggle: str  = "f4"
     auto_pause: bool = True
     dark: bool = False
+    theme: str = "dark"
+    always_on_top: bool = True
     target_title: Optional[str] = field(default=None, repr=False)
+    target_hwnd: int | None = field(default=None, repr=False)
+    target_class: str = field(default="", repr=False)
+    ui_last_page: str = "midi"
+    conversion_preset: str = "balanced"
+    enabled_providers: List[str] = field(default_factory=list)
+    window_geometry: str = ""
+    default_max_keys: int = 6
+    default_hold_scale: float = 0.55
+    default_max_duration: float = 0.35
+    default_ignore_drums: bool = True
+    conversion_transpose: int = 0
+    conversion_min_duration: float = 0.06
+    conversion_chord_merge: float = 0.03
+    conversion_max_keys: int = 6
+    conversion_range_handling: str = "octave_shift"
+    conversion_arrangement: str = "auto"
+    conversion_instrument_filter: str = "auto"
+    conversion_max_duration: float = 0.35
+    conversion_hold_scale: float = 0.55
+    conversion_ignore_drums: bool = True
+    conversion_track: str = ""
+    search_mode_filter: str = "All"
+    search_license_filter: str = "All"
+    last_search_query: str = ""
+    search_sort_column: int = -1
+    search_sort_desc: bool = False
+    search_column_widths: List[int] = field(default_factory=list)
+    library_sort: str = "favorite_title"
+    library_favorites_only: bool = False
+    library_column_widths: List[int] = field(default_factory=list)
+    dismissed_legacy_library_notice: bool = False
+    dismissed_legacy_library_fingerprint: str = ""
+    song_library_folder: Path | None = None
+    favorite_songs: List[str] = field(default_factory=list)
 
     def sec_per_tok(self) -> float:
         return 60 / (self.bpm * self.subdiv)
 
 CFG = Config()
 
+def _cfg_path(value) -> Path | None:
+    if not value:
+        return None
+    path = Path(value)
+    return path if path.is_absolute() else APP_DIR / path
+
 # ------------ load / save -------------------------------------------
-if DATA_FILE.exists():
+legacy_user_data_file = _legacy_user_data_file()
+settings_file = DATA_FILE
+if not settings_file.exists() and legacy_user_data_file and legacy_user_data_file.exists():
+    settings_file = legacy_user_data_file
+elif not settings_file.exists():
+    settings_file = LEGACY_DATA_FILE
+if settings_file.exists():
     try:
-        raw = json.loads(DATA_FILE.read_text("utf-8"))
+        raw = json.loads(settings_file.read_text("utf-8"))
         for k, v in raw.items():
-            setattr(CFG, k, Path(v) if k in ("folder", "sheet") else v)
+            setattr(CFG, k, _cfg_path(v) if k in ("folder", "sheet", "mapping_path", "converted_song", "song_library_folder") else v)
     except Exception as exc:
         print("⚠ settings load:", exc, file=sys.stderr)
 
 def save_cfg() -> None:
-    DATA_FILE.write_text(json.dumps(
+    atomic_write_json(DATA_FILE,
         {k: (str(v) if isinstance(v, Path) else v) for k, v in asdict(CFG).items()},
-        indent=2))
+        indent=2,
+    )
 
 # ───────── keyboard helpers ─────────────────────────────────────────
-def press(ch: str):
+def key_base(ch: str) -> str:
     if ch in SHIFT_MAP:
-        KB.press(Key.shift); KB.press(SHIFT_MAP[ch])
-    elif ch.isupper():
-        KB.press(Key.shift); KB.press(ch.lower())
-    else:
-        KB.press(ch)
+        return SHIFT_MAP[ch]
+    if len(ch) == 1 and ch.isupper():
+        return ch.lower()
+    return ch
+
+
+def press(ch: str):
+    input_backend.press(ch)
 
 def release(ch: str):
-    if ch in SHIFT_MAP:
-        KB.release(SHIFT_MAP[ch]); KB.release(Key.shift)
-    elif ch.isupper():
-        KB.release(ch.lower()); KB.release(Key.shift)
-    else:
-        KB.release(ch)
+    input_backend.release(ch)
+
+def release_all() -> None:
+    input_backend.release_all()
 
 # ───────── window list helper ───────────────────────────────────────
 def windows() -> list[Tuple[int, str]]:
@@ -160,7 +258,9 @@ class Player(threading.Thread):
         self._last_shift_needed = False        # for sticky-Shift
 
     def toggle(self): self.resume_evt.clear() if self.resume_evt.is_set() else self.resume_evt.set()
-    def stop(self):   self.stop_evt.set()
+    def stop(self):
+        self.stop_evt.set()
+        release_all()
 
     # strength mapping ------------------------------------------------
     @staticmethod
@@ -217,7 +317,8 @@ class Player(threading.Thread):
 
     @staticmethod
     def _neighbour(ch: str) -> str:
-        return random.choice(NEIGHBOURS.get(ch.lower(), list(NEIGHBOURS.keys())))
+        # Non-cryptographic randomness is intentional for playback humanization.
+        return random.choice(NEIGHBOURS.get(ch.lower(), list(NEIGHBOURS.keys())))  # nosec B311
 
     # run -------------------------------------------------------------
     def run(self):   # noqa: C901
@@ -243,14 +344,14 @@ class Player(threading.Thread):
 
             # sticky-Shift slip
             if self._last_shift_needed and isinstance(tok, str) and tok in SHIFT_REV \
-               and random.random() < p_shift:
+               and random.random() < p_shift:  # nosec B311
                 tok = SHIFT_REV[tok]
 
             # ordinary drop / slip
             slipped = False
-            if p_drop and random.random() < p_drop:
+            if p_drop and random.random() < p_drop:  # nosec B311
                 self.q.put(("progress", idx)); self._last_shift_needed = False; continue
-            if p_slip and isinstance(tok, str) and random.random() < p_slip:
+            if p_slip and isinstance(tok, str) and random.random() < p_slip:  # nosec B311
                 tok = self._neighbour(tok); slipped = True
 
             sec = CFG.sec_per_tok() * (1 + drift *
@@ -283,8 +384,8 @@ class Player(threading.Thread):
                     for i, n in enumerate(tok):
                         press(n)
                         if i < len(tok)-1:
-                            time.sleep(span * random.random())
-                    hold_var = 1 + random.uniform(-h_jit, h_jit)
+                            time.sleep(span * random.random())  # nosec B311
+                    hold_var = 1 + random.uniform(-h_jit, h_jit)  # nosec B311
                     main_hold = max(0.06, sec*CFG.hold*hold_var)
                     time.sleep(max(0.0, main_hold - (time.perf_counter()-base)))
                     for n in reversed(tok): release(n)
@@ -294,7 +395,7 @@ class Player(threading.Thread):
                 press(tok)
                 hold_len = max(
                     0.06,
-                    CFG.hold * sec * (1 + (random.uniform(-h_jit, h_jit) if not robot else 0))
+                    CFG.hold * sec * (1 + (random.uniform(-h_jit, h_jit) if not robot else 0))  # nosec B311
                 )
                 time.sleep(hold_len + max(0.0, onset_off))
                 release(tok)
@@ -305,7 +406,8 @@ class Player(threading.Thread):
             self.q.put(("progress", idx))
             self._last_shift_needed = self._needs_shift(tok)
 
-            if slipped and random.random() < 0.20:
-                time.sleep(random.uniform(0.3, 0.6))
+            if slipped and random.random() < 0.20:  # nosec B311
+                time.sleep(random.uniform(0.3, 0.6))  # nosec B311
 
+        release_all()
         self.q.put(("done", 1))
