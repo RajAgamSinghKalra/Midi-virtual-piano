@@ -1,0 +1,45 @@
+# Python caches and virtual environments
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+.venv/
+venv/
+
+# Local runtime state and secrets
+vp_autoplayer.json
+.env
+.env.*
+*.pfx
+*.p12
+*.pem
+*.key
+*.crt
+*.cer
+*.log
+*.tmp
+*.bak
+
+# Build outputs
+build/
+dist/
+*.exe
+*.zip
+*.msi
+*.spec.bak
+
+# Local imported/downloaded user content
+!songs/imported/
+songs/imported/*
+!songs/imported/.gitkeep
+songs/converted/*.json
+!songs/converted/.gitkeep
+
+# OS/editor noise
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/
