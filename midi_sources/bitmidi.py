@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from pathlib import Path
-from urllib.parse import quote_plus
+from urllib.parse import quote_plus, urlparse
 
 from bs4 import BeautifulSoup
 
@@ -22,25 +22,31 @@ class BitMidiProvider(MidiSourceProvider):
         for link in soup.find_all("a", href=True):
             href = link["href"]
             text = self._clean_title(link.get_text(" "))
-            if not text or href in seen:
+            if not text:
                 continue
-            if href.lower().endswith((".mid", ".midi")) or "/midi/" in href:
+            href_path = urlparse(href).path.lower()
+            text_lower = text.lower()
+            is_direct = href_path.endswith((".mid", ".midi"))
+            is_result_page = text_lower.endswith((".mid", ".midi")) and href_path.startswith("/")
+            if is_direct or is_result_page:
                 url = self._absolute(self.base_url, href)
-                seen.add(href)
+                if url in seen:
+                    continue
+                seen.add(url)
                 results.append(MidiSearchResult(
                     title=text,
                     source=self.name,
                     url=url,
-                    file_type="midi" if href.lower().endswith((".mid", ".midi")) else "page",
+                    file_type="midi" if is_direct else "page",
                     license_confidence=self.license_confidence,
                     import_mode="direct_download",
                 ))
             if len(results) >= 20:
                 break
-        return results
+        return sorted(results, key=lambda result: self._rank_key(query, result), reverse=True)
 
     def download(self, result: MidiSearchResult, output_dir: str | Path) -> Path:
-        if result.url.lower().endswith((".mid", ".midi")):
+        if urlparse(result.url).path.lower().endswith((".mid", ".midi")):
             return self._download_url(result.url, result.title, output_dir)
         response = self._get(result.url)
         response.raise_for_status()

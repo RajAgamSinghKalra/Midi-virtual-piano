@@ -8,8 +8,10 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 import json
 import os
+import secrets
 import shutil
 import sys
+import tempfile
 import threading
 import time
 import webbrowser
@@ -17,7 +19,7 @@ from pathlib import Path
 from queue import Empty, Queue
 from typing import Callable
 
-from PySide6.QtCore import QPoint, QRect, QObject, Qt, QTimer, Signal
+from PySide6.QtCore import QEvent, QPoint, QRect, QObject, Qt, QTimer, Signal
 from PySide6.QtGui import QCloseEvent, QIcon
 from PySide6.QtWidgets import (
     QApplication,
@@ -58,10 +60,20 @@ from PySide6.QtWidgets import (
 
 import autoplayer_core as core
 import input_backend
-from midi_importer import ConversionOptions, convert_midi_to_timed_song, describe_midi_tracks, summary_as_dict
-from midi_sources import MidiSearchResult, MidiSourceProvider, default_providers
+from midi_importer import ConversionOptions, convert_midi_to_timed_song, describe_midi_tracks, slugify, summary_as_dict
+from midi_humanizer import HumanizerProfile, describe_profile
+from midi_sources import ManualDownloadRequired, MidiSearchResult, MidiSourceProvider, default_providers
 from note_mapper import NoteMapper
-from security_limits import MAX_PROVIDER_RESULTS, SecurityLimitError, require_https_url, require_provider_host
+from security_limits import (
+    DOWNLOAD_CHUNK_BYTES,
+    MAX_MIDI_FILE_BYTES,
+    MAX_PROVIDER_RESULTS,
+    SecurityLimitError,
+    require_file_size,
+    require_https_url,
+    require_midi_header,
+    require_provider_host,
+)
 from storage_utils import require_inside, unique_path
 from timed_player import TimedPlayer
 from timed_song_schema import TimedSongValidationError, load_timed_song, save_timed_song, validate_timed_song
@@ -115,6 +127,10 @@ class LibrarySong:
     favorite_key: str
     valid: bool
     error: str = ""
+    total_seconds: float = 0.0
+    event_count: int = 0
+    note_count: int = 0
+    modified_ts: float = 0.0
 
 
 @dataclass(frozen=True)
@@ -282,6 +298,10 @@ class HotkeyBridge(QObject):
     triggered = Signal()
 
 
+class PlaybackHotkeyBridge(QObject):
+    triggered = Signal(str)
+
+
 class SearchBridge(QObject):
     finished = Signal(int, object, object, float)
 
@@ -299,20 +319,53 @@ class LibraryBridge(QObject):
 
 
 class StatusBanner(QFrame):
+    action_activated = Signal(str)
+
     def __init__(self):
         super().__init__()
         self.setObjectName("statusBanner")
-        layout = QHBoxLayout(self)
+        layout = QVBoxLayout(self)
         layout.setContentsMargins(12, 8, 12, 8)
+        layout.setSpacing(4)
         self.label = QLabel("Ready.")
         self.label.setWordWrap(True)
         layout.addWidget(self.label)
 
-    def set_message(self, message: str, kind: str = "info") -> None:
+        self.action_label = QLabel()
+        self.action_label.setObjectName("statusAction")
+        self.action_label.setTextFormat(Qt.RichText)
+        self.action_label.setTextInteractionFlags(Qt.TextBrowserInteraction)
+        self.action_label.setOpenExternalLinks(False)
+        self.action_label.linkActivated.connect(self._activate_action)
+        self.action_label.setVisible(False)
+        self._action_url: str | None = None
+        layout.addWidget(self.action_label, alignment=Qt.AlignLeft)
+
+    def set_message(
+        self,
+        message: str,
+        kind: str = "info",
+        *,
+        action_label: str | None = None,
+        action_url: str | None = None,
+    ) -> None:
         self.setProperty("kind", kind)
         self.style().unpolish(self)
         self.style().polish(self)
         self.label.setText(message)
+        self._action_url = action_url if action_label and action_url else None
+        if self._action_url:
+            # The href is fixed so provider-controlled URLs never enter rich text.
+            safe_label = action_label.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+            self.action_label.setText(f'<a href="action">{safe_label}</a>')
+            self.action_label.setVisible(True)
+        else:
+            self.action_label.clear()
+            self.action_label.setVisible(False)
+
+    def _activate_action(self, _href: str) -> None:
+        if self._action_url:
+            self.action_activated.emit(self._action_url)
 
 
 class SeekProgressBar(QProgressBar):
@@ -350,16 +403,22 @@ class PlaybackBar(QFrame):
     stop_clicked = Signal()
     save_clicked = Signal()
     seek_requested = Signal(float)
+    humanizer_toggled = Signal(bool)
+    speed_changed = Signal(float)
 
     def __init__(self):
         super().__init__()
         self.setObjectName("playbackBar")
-        layout = QHBoxLayout(self)
-        layout.setContentsMargins(16, 10, 16, 10)
-        layout.setSpacing(10)
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(16, 7, 16, 7)
+        layout.setSpacing(5)
+        controls = QHBoxLayout()
+        controls.setSpacing(8)
+        timeline = QHBoxLayout()
+        timeline.setSpacing(10)
 
         self.title_label = QLabel("No song loaded")
-        self.title_label.setMinimumWidth(180)
+        self.title_label.setMinimumWidth(130)
         self.title_label.setObjectName("playbackTitle")
         self.state_label = QLabel("No song loaded")
         self.state_label.setObjectName("muted")
@@ -370,6 +429,16 @@ class PlaybackBar(QFrame):
         title_box.addWidget(self.state_label)
         self.play_button = QPushButton("Play")
         self.stop_button = QPushButton("Stop")
+        self.humanizer_check = QCheckBox("Humanize")
+        self.speed_slider = QSlider(Qt.Horizontal)
+        self.speed_slider.setRange(50, 200)
+        self.speed_slider.setSingleStep(5)
+        self.speed_slider.setPageStep(10)
+        self.speed_slider.setFixedWidth(110)
+        self.speed_slider.setToolTip("Playback speed")
+        self.speed_button = QPushButton("1.00x")
+        self.speed_button.setToolTip("Reset playback speed")
+        self.speed_button.setFixedWidth(58)
         self.progress = SeekProgressBar()
         self.progress.setTextVisible(False)
         self.progress.setRange(0, 1000)
@@ -379,15 +448,23 @@ class PlaybackBar(QFrame):
 
         self.play_button.clicked.connect(self.play_clicked.emit)
         self.stop_button.clicked.connect(self.stop_clicked.emit)
+        self.humanizer_check.toggled.connect(self.humanizer_toggled.emit)
+        self.speed_slider.valueChanged.connect(self._speed_slider_changed)
+        self.speed_button.clicked.connect(lambda: self.set_speed(1.0, emit=True))
         self.save_button.clicked.connect(self.save_clicked.emit)
         self.progress.seek_requested.connect(self.seek_requested.emit)
 
-        layout.addLayout(title_box)
-        layout.addWidget(self.play_button)
-        layout.addWidget(self.stop_button)
-        layout.addWidget(self.progress, 1)
-        layout.addWidget(self.time_label)
-        layout.addWidget(self.save_button)
+        controls.addLayout(title_box, 1)
+        controls.addWidget(self.play_button)
+        controls.addWidget(self.stop_button)
+        controls.addWidget(self.humanizer_check)
+        controls.addWidget(self.speed_slider)
+        controls.addWidget(self.speed_button)
+        controls.addWidget(self.save_button)
+        timeline.addWidget(self.progress, 1)
+        timeline.addWidget(self.time_label)
+        layout.addLayout(controls)
+        layout.addLayout(timeline)
 
     def set_playing(self, playing: bool) -> None:
         self.play_button.setText("Pause" if playing else "Play")
@@ -407,6 +484,22 @@ class PlaybackBar(QFrame):
         self.state_label.setText(text)
         self.state_label.setToolTip(text)
         self.title_label.setToolTip(text)
+
+    def set_speed(self, speed: float, *, emit: bool = False) -> None:
+        value = max(50, min(200, int(round(float(speed) * 100))))
+        self.speed_slider.blockSignals(not emit)
+        self.speed_slider.setValue(value)
+        self.speed_slider.blockSignals(False)
+        self.speed_button.setText(f"{value / 100:.2f}x")
+
+    def _speed_slider_changed(self, value: int) -> None:
+        self.speed_button.setText(f"{value / 100:.2f}x")
+        self.speed_changed.emit(value / 100.0)
+
+    def set_humanizer_enabled(self, enabled: bool, *, emit: bool = False) -> None:
+        self.humanizer_check.blockSignals(not emit)
+        self.humanizer_check.setChecked(bool(enabled))
+        self.humanizer_check.blockSignals(False)
 
 
 class TitleBar(QFrame):
@@ -571,7 +664,7 @@ class SavedSongPicker(QDialog):
 
 
 class App(QMainWindow):
-    page_keys = ("midi", "search", "library", "sheets", "settings")
+    page_keys = ("midi", "humanizer", "search", "library", "sheets", "settings")
 
     def __init__(self, *, start_hotkeys: bool = True, persist_on_close: bool = True):
         super().__init__()
@@ -599,8 +692,15 @@ class App(QMainWindow):
         self.current_page_key = "midi"
         self.hotkey_bridge = HotkeyBridge()
         self.hotkey_bridge.triggered.connect(self.toggle_playback)
+        self.playback_hotkey_bridge = PlaybackHotkeyBridge()
+        self.playback_hotkey_bridge.triggered.connect(self._handle_playback_hotkey)
         self.hotkeys_enabled = start_hotkeys and os.environ.get("VP_AUTOPLAYER_DISABLE_HOTKEYS") != "1"
         self.hotkey_registered = False
+        self.playback_hotkeys_registered: set[str] = set()
+        self._quick_switch_active = False
+        self._quick_switch_original: dict[str, object] | None = None
+        self._active_humanizer_seed = int(getattr(CFG, "humanizer_seed", 1) or 1)
+        self._applying_humanizer_preset = False
         self.search_bridge = SearchBridge()
         self.search_bridge.finished.connect(self.search_finished)
         self.download_bridge = DownloadBridge()
@@ -614,6 +714,9 @@ class App(QMainWindow):
         self.search_cancel_requested = False
         self.download_request_id = 0
         self.download_running = False
+        self.failed_download_result: tuple[MidiSearchResult, MidiSourceProvider] | None = None
+        self.failed_download_action_url: str | None = None
+        self.failed_download_action_label: str | None = None
         self.convert_request_id = 0
         self.convert_running = False
         self.library_scan_request_id = 0
@@ -630,6 +733,9 @@ class App(QMainWindow):
         self.visible_search_rows: list[tuple[MidiSearchResult, MidiSourceProvider]] = []
         self.visible_library_rows: list[dict[str, object]] = []
         self.library_songs_by_path: dict[str, LibrarySong] = {}
+        self.library_cached_songs: list[LibrarySong] = []
+        self.library_cached_rows: list[dict[str, object]] = []
+        self.library_cache_ready = False
         self.live_windows: list[TargetWindow] = []
         self.midi_path: Path | None = None
         self.converted_path: Path | None = CFG.converted_song
@@ -642,6 +748,9 @@ class App(QMainWindow):
         self._load_initial_state()
         self._loading_state = False
         self._connect_timer()
+        self.quick_switch_release_timer = QTimer(self)
+        self.quick_switch_release_timer.setInterval(20)
+        self.quick_switch_release_timer.timeout.connect(self._check_quick_switch_release)
         QApplication.instance().installEventFilter(self)
 
         if self.hotkeys_enabled:
@@ -681,6 +790,7 @@ class App(QMainWindow):
         self.nav_buttons: dict[str, QPushButton] = {}
         labels = {
             "midi": "MIDI",
+            "humanizer": "Humanizer",
             "search": "Search",
             "library": "Library",
             "sheets": "Sheet Player",
@@ -705,6 +815,8 @@ class App(QMainWindow):
         self.playback.stop_clicked.connect(self.stop_player)
         self.playback.save_clicked.connect(self.save_converted_song)
         self.playback.seek_requested.connect(self.seek_playback)
+        self.playback.humanizer_toggled.connect(self._footer_humanizer_toggled)
+        self.playback.speed_changed.connect(self.set_playback_speed)
         self.save_song_button = self.playback.save_button
         self.export_json_button = self.save_song_button
         root_layout.addWidget(self.playback)
@@ -813,6 +925,7 @@ class App(QMainWindow):
     def _build_pages(self) -> None:
         self.pages: dict[str, QWidget] = {}
         self._build_midi_page()
+        self._build_humanizer_page()
         self._build_search_page()
         self._build_library_page()
         self._build_sheet_page()
@@ -828,10 +941,13 @@ class App(QMainWindow):
         choose_card, choose = self._card("1. Choose Song")
         choose_row = QHBoxLayout()
         self.search_online_button = self._primary_button("Search Internet")
+        self.import_midi_button = QPushButton("Import MIDI File")
         self.open_saved_song_button = QPushButton("Open Saved Songs")
         self.search_online_button.clicked.connect(lambda: self.show_page("search"))
+        self.import_midi_button.clicked.connect(self.import_local_midi)
         self.open_saved_song_button.clicked.connect(self.open_saved_song_picker)
         choose_row.addWidget(self.search_online_button, 1)
+        choose_row.addWidget(self.import_midi_button, 1)
         choose_row.addWidget(self.open_saved_song_button, 1)
         choose.addLayout(choose_row)
         self.midi_file_label = QLabel("No MIDI selected")
@@ -958,6 +1074,139 @@ class App(QMainWindow):
         group.setVisible(False)
         return group
 
+    # Humanizer page --------------------------------------------------------
+    def _build_humanizer_page(self) -> None:
+        page, layout = self._page("Humanizer", "Add bounded performance variation to MIDI playback without changing saved songs.")
+        self.humanizer_status = StatusBanner()
+        self.humanizer_status.set_message("Humanization is generated in memory. Converted JSON files remain unchanged.")
+        layout.addWidget(self.humanizer_status)
+
+        performance_card, performance = self._card("Performance")
+        enable_row = QHBoxLayout()
+        self.humanizer_enable_check = QCheckBox("Enable MIDI humanizer")
+        self.humanizer_enable_check.setChecked(bool(getattr(CFG, "humanizer_enabled", False)))
+        enable_row.addWidget(self.humanizer_enable_check)
+        enable_row.addStretch(1)
+        performance.addLayout(enable_row)
+
+        preset_row = QHBoxLayout()
+        preset_row.addWidget(QLabel("Preset"))
+        self.humanizer_preset_group = QButtonGroup(self)
+        self.humanizer_preset_buttons: dict[str, QPushButton] = {}
+        current_preset = str(getattr(CFG, "humanizer_preset", "natural") or "natural")
+        for preset in ("subtle", "natural", "loose", "custom"):
+            button = QPushButton(preset.title())
+            button.setCheckable(True)
+            button.setObjectName("segmentedButton")
+            button.setChecked(preset == current_preset)
+            self.humanizer_preset_group.addButton(button)
+            self.humanizer_preset_buttons[preset] = button
+            preset_row.addWidget(button)
+        if not self.humanizer_preset_group.checkedButton():
+            self.humanizer_preset_buttons["natural"].setChecked(True)
+        preset_row.addStretch(1)
+        performance.addLayout(preset_row)
+
+        intensity_form = QFormLayout()
+        self.humanizer_intensity_slider = QSlider(Qt.Horizontal)
+        self.humanizer_intensity_slider.setRange(0, 100)
+        self.humanizer_intensity_slider.setSingleStep(1)
+        self.humanizer_intensity_slider.setPageStep(5)
+        self.humanizer_intensity_slider.setTickInterval(5)
+        self.humanizer_intensity_slider.setTickPosition(QSlider.TicksBelow)
+        self.humanizer_intensity_slider.setToolTip("Drag or use arrow keys for 1% adjustments; track clicks move 5%.")
+        self.humanizer_intensity_slider.setValue(int(getattr(CFG, "humanizer_intensity", 35)))
+        self.humanizer_intensity_value = QLabel()
+        self.humanizer_intensity_value.setObjectName("valueLabel")
+        intensity_form.addRow(
+            "Intensity",
+            self._slider_value_row(self.humanizer_intensity_slider, self.humanizer_intensity_value),
+        )
+        performance.addLayout(intensity_form)
+        self.humanizer_summary_label = QLabel()
+        self.humanizer_summary_label.setObjectName("detailsText")
+        self.humanizer_summary_label.setWordWrap(True)
+        performance.addWidget(self.humanizer_summary_label)
+        layout.addWidget(performance_card)
+
+        effects_card, effects = self._card("Effects")
+        effects_grid = QGridLayout()
+        self.humanizer_timing_check = QCheckBox("Timing variation")
+        self.humanizer_hold_check = QCheckBox("Hold variation")
+        self.humanizer_chord_check = QCheckBox("Chord spread")
+        self.humanizer_drift_check = QCheckBox("Phrase drift")
+        self.humanizer_wrong_check = QCheckBox("Adjacent wrong keys")
+        self.humanizer_repeat_check = QCheckBox("Repeat the same performance")
+        effect_values = (
+            (self.humanizer_timing_check, "humanizer_timing", True),
+            (self.humanizer_hold_check, "humanizer_hold", True),
+            (self.humanizer_chord_check, "humanizer_chord_spread", True),
+            (self.humanizer_drift_check, "humanizer_phrase_drift", True),
+            (self.humanizer_wrong_check, "humanizer_wrong_notes", True),
+            (self.humanizer_repeat_check, "humanizer_repeat_performance", False),
+        )
+        for index, (check, field, default) in enumerate(effect_values):
+            check.setChecked(bool(getattr(CFG, field, default)))
+            effects_grid.addWidget(check, index // 2, index % 2)
+        effects.addLayout(effects_grid)
+        layout.addWidget(effects_card)
+
+        tools_card, tools = self._card("Performance Tools")
+        silence_row = QHBoxLayout()
+        self.auto_skip_silence_check = QCheckBox("Automatically skip silent gaps longer than")
+        self.auto_skip_silence_check.setChecked(bool(getattr(CFG, "auto_skip_silence", False)))
+        self.auto_skip_threshold_spin = QDoubleSpinBox()
+        self.auto_skip_threshold_spin.setRange(0.5, 30.0)
+        self.auto_skip_threshold_spin.setSingleStep(0.5)
+        self.auto_skip_threshold_spin.setSuffix(" s")
+        self.auto_skip_threshold_spin.setValue(float(getattr(CFG, "auto_skip_threshold", 3.0)))
+        silence_row.addWidget(self.auto_skip_silence_check)
+        silence_row.addWidget(self.auto_skip_threshold_spin)
+        silence_row.addStretch(1)
+        tools.addLayout(silence_row)
+
+        alternate_row = QHBoxLayout()
+        alternate_row.addWidget(QLabel("F1 hold song"))
+        self.quick_switch_song_label = QLabel("No alternate song selected")
+        self.quick_switch_song_label.setObjectName("songName")
+        self.select_quick_switch_button = QPushButton("Choose Song")
+        self.clear_quick_switch_button = QPushButton("Clear")
+        self.select_quick_switch_button.clicked.connect(self.select_quick_switch_song)
+        self.clear_quick_switch_button.clicked.connect(self.clear_quick_switch_song)
+        alternate_row.addWidget(self.quick_switch_song_label, 1)
+        alternate_row.addWidget(self.select_quick_switch_button)
+        alternate_row.addWidget(self.clear_quick_switch_button)
+        tools.addLayout(alternate_row)
+        shortcut_note = QLabel("Hold the configured switch key during MIDI playback to temporarily play this song. Release it to resume the original.")
+        shortcut_note.setObjectName("muted")
+        shortcut_note.setWordWrap(True)
+        tools.addWidget(shortcut_note)
+        layout.addWidget(tools_card)
+
+        reset = QPushButton("Reset Humanizer")
+        reset.clicked.connect(self.reset_humanizer_settings)
+        layout.addWidget(reset, alignment=Qt.AlignRight)
+        layout.addStretch(1)
+
+        self.humanizer_enable_check.toggled.connect(self._humanizer_settings_changed)
+        self.humanizer_intensity_slider.valueChanged.connect(self._humanizer_settings_changed)
+        self.humanizer_preset_group.buttonClicked.connect(self._humanizer_preset_clicked)
+        for check in (
+            self.humanizer_timing_check,
+            self.humanizer_hold_check,
+            self.humanizer_chord_check,
+            self.humanizer_drift_check,
+            self.humanizer_wrong_check,
+            self.humanizer_repeat_check,
+            self.auto_skip_silence_check,
+        ):
+            check.toggled.connect(self._humanizer_settings_changed)
+        self.auto_skip_threshold_spin.valueChanged.connect(self._humanizer_settings_changed)
+        self._update_humanizer_ui()
+
+        self.pages["humanizer"] = self._page_scroller(page)
+        self.stack.addWidget(self.pages["humanizer"])
+
     # Search page ------------------------------------------------------------
     def _build_search_page(self) -> None:
         page, layout = self._page("Search", "Find MIDI files and import them safely.")
@@ -973,6 +1222,7 @@ class App(QMainWindow):
         self.cancel_search_button = QPushButton("Cancel")
         self.cancel_search_button.setEnabled(False)
         self.cancel_search_button.clicked.connect(self.cancel_search)
+        self.search_status.action_activated.connect(self.open_failed_download_action)
         top.addWidget(self.search_edit, 1)
         top.addWidget(self.search_button)
         top.addWidget(self.cancel_search_button)
@@ -1080,7 +1330,11 @@ class App(QMainWindow):
         toolbar = QHBoxLayout()
         self.library_filter = QLineEdit()
         self.library_filter.setPlaceholderText("Search library")
-        self.library_filter.textChanged.connect(self.refresh_library)
+        self.library_filter_timer = QTimer(self)
+        self.library_filter_timer.setSingleShot(True)
+        self.library_filter_timer.setInterval(90)
+        self.library_filter_timer.timeout.connect(self._render_library_rows)
+        self.library_filter.textChanged.connect(self._schedule_library_filter)
         self.library_favorites_only_check = QCheckBox("Favorites only")
         self.library_favorites_only_check.setChecked(bool(getattr(CFG, "library_favorites_only", False)))
         self.library_favorites_only_check.toggled.connect(self.library_filter_changed)
@@ -1249,10 +1503,22 @@ class App(QMainWindow):
         self.always_on_top_check.setChecked(bool(getattr(CFG, "always_on_top", True)))
         self.always_on_top_check.toggled.connect(self.always_on_top_changed)
         self.hotkey_edit = QLineEdit(CFG.toggle)
+        self.quick_switch_hotkey_edit = QLineEdit(str(getattr(CFG, "quick_switch_hotkey", "f1")))
+        self.speed_up_hotkey_edit = QLineEdit(str(getattr(CFG, "speed_up_hotkey", "up")))
+        self.speed_down_hotkey_edit = QLineEdit(str(getattr(CFG, "speed_down_hotkey", "down")))
+        self.skip_next_hotkey_edit = QLineEdit(str(getattr(CFG, "skip_next_hotkey", "right")))
         form.addRow("Target window", target_row)
         form.addRow("Auto-pause", self.auto_pause_check)
         form.addRow("Always on top", self.always_on_top_check)
-        form.addRow("Hotkey", self.hotkey_edit)
+        form.addRow("Play / pause", self.hotkey_edit)
+        form.addRow("Hold alternate song", self.quick_switch_hotkey_edit)
+        form.addRow("Speed up", self.speed_up_hotkey_edit)
+        form.addRow("Speed down", self.speed_down_hotkey_edit)
+        form.addRow("Next note", self.skip_next_hotkey_edit)
+        shortcut_note = QLabel("Playback-control shortcuts are global only while a MIDI song is active.")
+        shortcut_note.setObjectName("muted")
+        shortcut_note.setWordWrap(True)
+        form.addRow("", shortcut_note)
         playback.addLayout(form)
         layout.addWidget(playback_card)
 
@@ -1360,7 +1626,11 @@ class App(QMainWindow):
 
         providers_card, providers_layout = self._card("MIDI Providers")
         self.provider_checks: dict[str, QCheckBox] = {}
-        enabled = set(getattr(CFG, "enabled_providers", []) or [p.name for p in self.all_providers])
+        saved_providers = list(getattr(CFG, "enabled_providers", []) or [])
+        provider_selection_configured = bool(
+            getattr(CFG, "enabled_providers_configured", False) or saved_providers
+        )
+        enabled = set(saved_providers if provider_selection_configured else [p.name for p in self.all_providers])
         providers_grid = QGridLayout()
         providers_grid.setHorizontalSpacing(18)
         providers_grid.setVerticalSpacing(6)
@@ -1369,12 +1639,15 @@ class App(QMainWindow):
             check.setChecked(provider.name in enabled)
             self.provider_checks[provider.name] = check
             providers_grid.addWidget(check, index // 2, index % 2)
+            check.toggled.connect(self.provider_selection_changed)
         providers_layout.addLayout(providers_grid)
         layout.addWidget(providers_card)
 
         legal = QLabel(
             f"Security: {APP_TITLE} sends keyboard input only after you press Play and a live target window is selected. "
             "It does not collect telemetry, credentials, browser cookies, tokens, or Roblox data. "
+            "Each provider session is temporary and local to this app process; users never share an account through the app. "
+            "A provider may still apply guest limits to people sharing the same public network address. "
             "Only import files you have rights to use. Roblox experiences may have rules about automation."
         )
         legal.setObjectName("muted")
@@ -1405,6 +1678,12 @@ class App(QMainWindow):
         self.subdiv_spin.setValue(float(CFG.subdiv))
         self._update_mapping_label()
         self._update_storage_label()
+        quick_switch = app_path(getattr(CFG, "quick_switch_song", None))
+        if not quick_switch or not quick_switch.exists():
+            CFG.quick_switch_song = None
+        self.playback.set_speed(float(getattr(CFG, "playback_speed", 1.0)))
+        self.playback.set_humanizer_enabled(bool(getattr(CFG, "humanizer_enabled", False)))
+        self._update_humanizer_ui()
         self._refresh_track_picker()
         remembered_song = app_path(self.converted_path) if self.converted_path else None
         if remembered_song and remembered_song.exists():
@@ -1443,6 +1722,148 @@ class App(QMainWindow):
             self.refresh_library()
         elif key == "sheets":
             self.refresh_sheets()
+
+    # humanizer/settings helpers -------------------------------------------
+    def _current_humanizer_profile(self) -> HumanizerProfile:
+        return HumanizerProfile(
+            enabled=bool(getattr(CFG, "humanizer_enabled", False)),
+            intensity=int(getattr(CFG, "humanizer_intensity", 35)),
+            timing=bool(getattr(CFG, "humanizer_timing", True)),
+            hold=bool(getattr(CFG, "humanizer_hold", True)),
+            chord_spread=bool(getattr(CFG, "humanizer_chord_spread", True)),
+            phrase_drift=bool(getattr(CFG, "humanizer_phrase_drift", True)),
+            wrong_notes=bool(getattr(CFG, "humanizer_wrong_notes", True)),
+        )
+
+    def _store_humanizer_settings(self) -> None:
+        CFG.humanizer_enabled = self.humanizer_enable_check.isChecked()
+        CFG.humanizer_intensity = self.humanizer_intensity_slider.value()
+        CFG.humanizer_timing = self.humanizer_timing_check.isChecked()
+        CFG.humanizer_hold = self.humanizer_hold_check.isChecked()
+        CFG.humanizer_chord_spread = self.humanizer_chord_check.isChecked()
+        CFG.humanizer_phrase_drift = self.humanizer_drift_check.isChecked()
+        CFG.humanizer_wrong_notes = self.humanizer_wrong_check.isChecked()
+        CFG.humanizer_repeat_performance = self.humanizer_repeat_check.isChecked()
+        CFG.auto_skip_silence = self.auto_skip_silence_check.isChecked()
+        CFG.auto_skip_threshold = self.auto_skip_threshold_spin.value()
+
+    def _update_humanizer_ui(self) -> None:
+        self._update_percent_label(self.humanizer_intensity_value, self.humanizer_intensity_slider.value())
+        self.humanizer_summary_label.setText(describe_profile(self._current_humanizer_profile()))
+        self.auto_skip_threshold_spin.setEnabled(self.auto_skip_silence_check.isChecked())
+        self.playback.set_humanizer_enabled(bool(getattr(CFG, "humanizer_enabled", False)))
+        self._update_quick_switch_label()
+
+    def _humanizer_settings_changed(self, *_args) -> None:
+        if self._applying_humanizer_preset:
+            return
+        if not self._loading_state:
+            CFG.humanizer_preset = "custom"
+            if "custom" in self.humanizer_preset_buttons:
+                self.humanizer_preset_buttons["custom"].setChecked(True)
+        self._store_humanizer_settings()
+        self._update_humanizer_ui()
+        if not self._loading_state:
+            core.save_cfg()
+            self._restart_timed_for_profile_change()
+
+    def _humanizer_preset_clicked(self, button: QPushButton) -> None:
+        preset = next((name for name, candidate in self.humanizer_preset_buttons.items() if candidate is button), "custom")
+        if preset == "custom":
+            CFG.humanizer_preset = "custom"
+            core.save_cfg()
+            return
+        values = {
+            "subtle": (20, True, True, True, True, False),
+            "natural": (35, True, True, True, True, True),
+            "loose": (70, True, True, True, True, True),
+        }[preset]
+        self._applying_humanizer_preset = True
+        try:
+            self.humanizer_intensity_slider.setValue(values[0])
+            for check, checked in zip(
+                (
+                    self.humanizer_timing_check,
+                    self.humanizer_hold_check,
+                    self.humanizer_chord_check,
+                    self.humanizer_drift_check,
+                    self.humanizer_wrong_check,
+                ),
+                values[1:],
+            ):
+                check.setChecked(checked)
+        finally:
+            self._applying_humanizer_preset = False
+        CFG.humanizer_preset = preset
+        self._store_humanizer_settings()
+        self._update_humanizer_ui()
+        core.save_cfg()
+        self._restart_timed_for_profile_change()
+
+    def reset_humanizer_settings(self) -> None:
+        self._applying_humanizer_preset = True
+        try:
+            self.humanizer_enable_check.setChecked(False)
+            self.humanizer_intensity_slider.setValue(35)
+            for check in (
+                self.humanizer_timing_check,
+                self.humanizer_hold_check,
+                self.humanizer_chord_check,
+                self.humanizer_drift_check,
+                self.humanizer_wrong_check,
+            ):
+                check.setChecked(True)
+            self.humanizer_repeat_check.setChecked(False)
+            self.auto_skip_silence_check.setChecked(False)
+            self.auto_skip_threshold_spin.setValue(3.0)
+            self.humanizer_preset_buttons["natural"].setChecked(True)
+        finally:
+            self._applying_humanizer_preset = False
+        CFG.humanizer_preset = "natural"
+        self._store_humanizer_settings()
+        self._update_humanizer_ui()
+        core.save_cfg()
+        self._restart_timed_for_profile_change()
+
+    def _update_quick_switch_label(self) -> None:
+        path = app_path(getattr(CFG, "quick_switch_song", None))
+        if path and path.exists():
+            self.quick_switch_song_label.setText(self._timed_song_title(path))
+            self.quick_switch_song_label.setToolTip(str(path))
+            self.clear_quick_switch_button.setEnabled(True)
+        else:
+            self.quick_switch_song_label.setText("No alternate song selected")
+            self.quick_switch_song_label.setToolTip("")
+            self.clear_quick_switch_button.setEnabled(False)
+
+    def select_quick_switch_song(self) -> None:
+        paths = self._saved_song_paths()
+        if not paths:
+            self.humanizer_status.set_message("No saved songs are available.", "info")
+            return
+        dialog = SavedSongPicker(self, paths, self._timed_song_title, self._is_favorite_song)
+        dialog.setWindowTitle("Choose Alternate Song")
+        if dialog.exec() == QDialog.Accepted and dialog.selected_path:
+            CFG.quick_switch_song = dialog.selected_path
+            self._update_quick_switch_label()
+            if isinstance(self.player, TimedPlayer):
+                self._unregister_playback_hotkeys()
+                self._register_playback_hotkeys()
+            core.save_cfg()
+            self.humanizer_status.set_message(f"Alternate song selected: {self._timed_song_title(dialog.selected_path)}", "success")
+
+    def clear_quick_switch_song(self) -> None:
+        CFG.quick_switch_song = None
+        self._update_quick_switch_label()
+        if isinstance(self.player, TimedPlayer):
+            self._unregister_playback_hotkeys()
+            self._register_playback_hotkeys()
+        core.save_cfg()
+        self.humanizer_status.set_message("Alternate song cleared.", "info")
+
+    def _footer_humanizer_toggled(self, enabled: bool) -> None:
+        if self.humanizer_enable_check.isChecked() != bool(enabled):
+            self.humanizer_enable_check.setChecked(bool(enabled))
 
     # validation/helpers -----------------------------------------------------
     def _default_mapping_path(self) -> Path:
@@ -1518,15 +1939,28 @@ class App(QMainWindow):
     def _library_song_for_path(self, path: str | Path) -> LibrarySong:
         resolved = Path(path).resolve()
         source_kind = self._library_source_kind(resolved)
+        total_seconds = 0.0
+        event_count = 0
+        note_count = 0
         try:
             song = load_timed_song(resolved)
-            title = self._timed_song_title(resolved)
+            raw_title = str(song.get("title") or "").strip()
+            file_name = display_name(resolved)
+            title = f"{raw_title} ({file_name})" if raw_title and raw_title.casefold() != file_name.casefold() else raw_title or file_name
+            events = list(song.get("events", []))
+            total_seconds = self._timed_song_total_seconds(song)
+            event_count = len(events)
+            note_count = sum(len(event.get("midi_notes", [])) for event in events)
             valid = True
             error = ""
         except Exception as exc:
-            title = self._timed_song_title(resolved)
+            title = display_name(resolved)
             valid = False
             error = str(exc)
+        try:
+            modified_ts = resolved.stat().st_mtime
+        except OSError:
+            modified_ts = 0.0
         return LibrarySong(
             path=resolved,
             title=title,
@@ -1537,6 +1971,10 @@ class App(QMainWindow):
             favorite_key=self._library_song_key(resolved),
             valid=valid,
             error=error,
+            total_seconds=total_seconds,
+            event_count=event_count,
+            note_count=note_count,
+            modified_ts=modified_ts,
         )
 
     def _library_songs(self) -> list[LibrarySong]:
@@ -1585,7 +2023,11 @@ class App(QMainWindow):
 
     def refresh_saved_song_combo(self) -> None:
         if hasattr(self, "open_saved_song_button"):
-            self.open_saved_song_button.setEnabled(bool(self._saved_song_paths()))
+            if self.library_cache_ready:
+                has_songs = bool(self.library_cached_songs)
+            else:
+                has_songs = bool(self._saved_song_paths())
+            self.open_saved_song_button.setEnabled(has_songs)
 
     def current_saved_song_path(self) -> Path | None:
         return None
@@ -1603,6 +2045,65 @@ class App(QMainWindow):
         if dialog.exec() == QDialog.Accepted and dialog.selected_path:
             if self._set_converted_song_path(dialog.selected_path):
                 self.midi_status.set_message(f"Loaded saved song: {self._timed_song_title(dialog.selected_path)}", "success")
+
+    def import_local_midi(self) -> None:
+        filename, _filter = QFileDialog.getOpenFileName(
+            self,
+            "Import MIDI File",
+            str(Path.home()),
+            "MIDI files (*.mid *.midi);;All files (*)",
+        )
+        if not filename:
+            return
+        try:
+            imported = self._copy_local_midi(Path(filename))
+        except Exception as exc:
+            self.midi_status.set_message(f"Import failed: {exc}", "error")
+            return
+        self._set_imported_midi_path(imported)
+        self.midi_status.set_message(f"Imported {imported.name}. Choose a preset and click Convert.", "success")
+
+    def _copy_local_midi(self, source: Path) -> Path:
+        source = source.expanduser().resolve()
+        if source.suffix.lower() not in {".mid", ".midi"}:
+            raise ValueError("Choose a .mid or .midi file.")
+        require_file_size(source, MAX_MIDI_FILE_BYTES, "MIDI file")
+        with source.open("rb") as handle:
+            require_midi_header(handle.read(4))
+        describe_midi_tracks(source)
+
+        out_dir = core.imported_songs_dir()
+        out_dir.mkdir(parents=True, exist_ok=True)
+        target = unique_path(out_dir / f"{slugify(source.stem)}{source.suffix.lower()}")
+        fd, temp_name = tempfile.mkstemp(prefix=f".{target.name}.", suffix=".tmp", dir=str(out_dir))
+        temp = Path(temp_name)
+        try:
+            with source.open("rb") as src, os.fdopen(fd, "wb") as dst:
+                shutil.copyfileobj(src, dst, length=DOWNLOAD_CHUNK_BYTES)
+                dst.flush()
+                os.fsync(dst.fileno())
+            os.replace(temp, target)
+        except Exception:
+            try:
+                temp.unlink(missing_ok=True)
+            finally:
+                raise
+        return target
+
+    def _set_imported_midi_path(self, path: Path) -> None:
+        self._stop_player_if_replacing_timed_song(path)
+        self.midi_path = path
+        self.converted_path = None
+        CFG.converted_song = None
+        self.preferred_mode = "timed"
+        self.current_timed_seconds = 0.0
+        self.pending_timed_start = 0.0
+        self.timed_total_seconds = 0.0
+        self.convert_summary.setText("Converted songs are auto-saved to the configured save folder.")
+        self.playback.title_label.setText("No song loaded")
+        self.playback.set_progress(0, 0)
+        self._refresh_track_picker()
+        self._update_midi_labels()
 
     def _update_saved_song_action_buttons(self) -> None:
         self.refresh_saved_song_combo()
@@ -1707,8 +2208,18 @@ class App(QMainWindow):
         if hasattr(self, "provider_checks"):
             enabled = {name for name, check in self.provider_checks.items() if check.isChecked()}
             return [provider for provider in self.all_providers if provider.name in enabled]
-        enabled_cfg = set(getattr(CFG, "enabled_providers", []) or [p.name for p in self.all_providers])
+        saved = list(getattr(CFG, "enabled_providers", []) or [])
+        configured = bool(getattr(CFG, "enabled_providers_configured", False) or saved)
+        enabled_cfg = set(saved if configured else [p.name for p in self.all_providers])
         return [provider for provider in self.all_providers if provider.name in enabled_cfg]
+
+    def provider_selection_changed(self, _checked: bool = False) -> None:
+        if not hasattr(self, "provider_checks"):
+            return
+        CFG.enabled_providers = [name for name, check in self.provider_checks.items() if check.isChecked()]
+        CFG.enabled_providers_configured = True
+        if not self._loading_state and self.persist_on_close:
+            core.save_cfg()
 
     def _selected_preset(self) -> str:
         for name, button in self.preset_buttons.items():
@@ -1962,6 +2473,9 @@ class App(QMainWindow):
         request_id = self.search_request_id
         self.search_running = True
         self.search_cancel_requested = False
+        self.failed_download_result = None
+        self.failed_download_action_url = None
+        self.failed_download_action_label = None
         CFG.last_search_query = query
         if not self._loading_state and self.persist_on_close:
             core.save_cfg()
@@ -2209,6 +2723,9 @@ class App(QMainWindow):
         self.download_request_id += 1
         request_id = self.download_request_id
         self.download_running = True
+        self.failed_download_result = None
+        self.failed_download_action_url = None
+        self.failed_download_action_label = None
         self.search_table.setEnabled(False)
         self.search_status.set_message(f"Importing {result.title} in the background...", "info")
         threading.Thread(target=self._download_worker, args=(request_id, result, provider), daemon=True).start()
@@ -2217,9 +2734,9 @@ class App(QMainWindow):
         try:
             downloaded = provider.download(result, core.imported_songs_dir())
         except Exception as exc:
-            self.download_bridge.finished.emit(request_id, None, result, provider, str(exc))
+            self.download_bridge.finished.emit(request_id, None, result, provider, exc)
             return
-        self.download_bridge.finished.emit(request_id, downloaded, result, provider, "")
+        self.download_bridge.finished.emit(request_id, downloaded, result, provider, None)
 
     def download_finished(
         self,
@@ -2227,20 +2744,66 @@ class App(QMainWindow):
         downloaded: Path | None,
         result: MidiSearchResult,
         provider: MidiSourceProvider,
-        error: str,
+        error: object,
     ) -> None:
         if request_id != self.download_request_id:
             return
         self.download_running = False
         self.search_table.setEnabled(True)
         if error or downloaded is None:
-            self.search_status.set_message(f"Download failed: {error}", "error")
+            self.failed_download_result = (result, provider)
+            prefix = "Direct import unavailable" if isinstance(error, ManualDownloadRequired) else "Download failed"
+            message = str(error).strip() if error else "The provider did not return a file."
+            action_url = getattr(error, "action_url", None) if isinstance(error, ManualDownloadRequired) else None
+            action_label = getattr(error, "action_label", None) if isinstance(error, ManualDownloadRequired) else None
+            if action_url:
+                try:
+                    require_https_url(action_url)
+                    require_provider_host(action_url, getattr(provider, "base_url", None))
+                except (SecurityLimitError, ValueError):
+                    action_url = None
+                    action_label = None
+            if isinstance(error, ManualDownloadRequired) and not action_url:
+                try:
+                    require_https_url(result.url)
+                    require_provider_host(result.url, getattr(provider, "base_url", None))
+                    action_url = result.url
+                    action_label = action_label or "Open provider page"
+                except (SecurityLimitError, ValueError):
+                    action_url = None
+                    action_label = None
+            self.failed_download_action_url = action_url
+            self.failed_download_action_label = action_label
+            self.search_status.set_message(
+                f"{prefix}: {message}",
+                "error",
+                action_label=action_label,
+                action_url=action_url,
+            )
             return
-        self.midi_path = downloaded
-        self._refresh_track_picker()
+        self.failed_download_result = None
+        self.failed_download_action_url = None
+        self.failed_download_action_label = None
+        self._set_imported_midi_path(downloaded)
         self.show_page("midi")
         self.midi_status.set_message(f"Imported {downloaded.name}. Choose a preset and click Convert.", "success")
-        self._update_midi_labels()
+
+    def open_failed_download_action(self, action_url: str | None = None) -> None:
+        url = action_url or self.failed_download_action_url
+        if not url:
+            return
+        webbrowser.open(url)
+        action_label = self.failed_download_action_label or "Open provider page"
+        self.search_status.set_message(
+            "Opened the provider page in your browser. HamieNET may still require you to press its reset button or sign in; the app does not submit that form or share browser sessions.",
+            "info",
+            action_label=action_label,
+            action_url=url,
+        )
+
+    def open_failed_download_result(self) -> None:
+        """Compatibility wrapper for older callers."""
+        self.open_failed_download_action()
 
     # Library actions --------------------------------------------------------
     def _library_song_key(self, path: str | Path) -> str:
@@ -2365,38 +2928,22 @@ class App(QMainWindow):
             "external": "External",
         }
         source = source_labels.get(song_info.source_kind, song_info.source_kind.title())
-        try:
-            song = load_timed_song(path)
-            events = song.get("events", [])
-            total = self._timed_song_total_seconds(song)
-            notes = sum(len(event.get("midi_notes", [])) for event in events)
-            title = song_info.title
-            valid = True
-        except Exception:
-            events = []
-            total = 0.0
-            notes = 0
-            title = song_info.title
-            valid = False
-        try:
-            modified_ts = path.stat().st_mtime
-            modified = datetime.fromtimestamp(modified_ts).strftime("%Y-%m-%d %H:%M")
-        except OSError:
-            modified_ts = 0.0
-            modified = ""
+        total = song_info.total_seconds
+        modified_ts = song_info.modified_ts
+        modified = datetime.fromtimestamp(modified_ts).strftime("%Y-%m-%d %H:%M") if modified_ts else ""
         return {
             "path": path,
             "favorite": favorite,
-            "title": title,
+            "title": song_info.title,
             "length_seconds": total,
             "length": format_seconds(total),
-            "events": len(events),
-            "notes": notes,
+            "events": song_info.event_count,
+            "notes": song_info.note_count,
             "source": source,
             "modified": modified,
             "modified_ts": modified_ts,
             "file": path.name,
-            "valid": valid,
+            "valid": song_info.valid,
             "source_kind": song_info.source_kind,
             "deletable": song_info.is_deletable,
             "renameable": song_info.is_renameable,
@@ -2429,7 +2976,10 @@ class App(QMainWindow):
         if visible:
             self.legacy_library_message.setText(f"{len(legacy)} bundled or old app-folder song(s) are available outside your save folder.")
 
-    def refresh_library(self) -> None:
+    def _schedule_library_filter(self, _text: str = "") -> None:
+        self.library_filter_timer.start()
+
+    def _render_library_rows(self) -> None:
         if not hasattr(self, "library_table"):
             return
         self._update_legacy_library_banner()
@@ -2437,11 +2987,7 @@ class App(QMainWindow):
         favorites_only = self.library_favorites_only_check.isChecked() if hasattr(self, "library_favorites_only_check") else False
         selected = self.current_library_path()
         rows: list[dict[str, object]] = []
-        core.converted_songs_dir().mkdir(parents=True, exist_ok=True)
-        songs = self._library_songs()
-        self.library_songs_by_path = {self._path_key(song.path): song for song in songs}
-        for song in songs:
-            row = self._library_row_data(song)
+        for row in self.library_cached_rows:
             if favorites_only and not row["favorite"]:
                 continue
             if query and query not in f"{row['title']} {row['file']} {row['source']}".casefold():
@@ -2473,6 +3019,17 @@ class App(QMainWindow):
         self.library_selection_changed()
         self.refresh_saved_song_combo()
 
+    def refresh_library(self) -> None:
+        if not hasattr(self, "library_table"):
+            return
+        core.converted_songs_dir().mkdir(parents=True, exist_ok=True)
+        songs = self._library_songs()
+        self.library_cached_songs = songs
+        self.library_cached_rows = [self._library_row_data(song) for song in songs]
+        self.library_songs_by_path = {self._path_key(song.path): song for song in songs}
+        self.library_cache_ready = True
+        self._render_library_rows()
+
     def refresh_library_async(self) -> None:
         if self.library_scan_running:
             return
@@ -2499,7 +3056,11 @@ class App(QMainWindow):
         if result.error:
             self.library_details.setText(f"Library scan failed: {result.error}") if hasattr(self, "library_details") else None
             return
-        self.refresh_library()
+        self.library_cached_songs = result.songs
+        self.library_cached_rows = result.rows
+        self.library_songs_by_path = {self._path_key(song.path): song for song in result.songs}
+        self.library_cache_ready = True
+        self._render_library_rows()
 
     def current_library_path(self) -> Path | None:
         if not hasattr(self, "library_table"):
@@ -2596,7 +3157,7 @@ class App(QMainWindow):
         CFG.library_sort = str(self.library_sort_combo.currentData() or "favorite_title")
         if not self._loading_state and self.persist_on_close:
             core.save_cfg()
-        self.refresh_library()
+        self._render_library_rows()
 
     def copy_legacy_songs_to_library(self) -> None:
         copied = 0
@@ -2810,7 +3371,9 @@ class App(QMainWindow):
         self._apply_theme()
 
     def save_settings(self) -> None:
-        self.apply_common_settings()
+        if not self.apply_common_settings():
+            return
+        self._store_humanizer_settings()
         CFG.always_on_top = self.always_on_top_check.isChecked()
         CFG.theme = str(self.theme_combo.currentData() or self._configured_theme_key())
         CFG.dark = CFG.theme not in ("light", "github_light")
@@ -2826,6 +3389,7 @@ class App(QMainWindow):
             core.imported_songs_dir()
             self._update_storage_label()
         CFG.enabled_providers = [name for name, check in self.provider_checks.items() if check.isChecked()]
+        CFG.enabled_providers_configured = True
         CFG.last_search_query = self.search_edit.text().strip() if hasattr(self, "search_edit") else getattr(CFG, "last_search_query", "")
         CFG.search_sort_column = self.search_sort_column if self.search_sort_column is not None else -1
         CFG.search_sort_desc = self.search_sort_order == Qt.DescendingOrder
@@ -2840,6 +3404,9 @@ class App(QMainWindow):
             self._preset_changed()
         if self.hotkeys_enabled:
             self._register_hotkey()
+            if isinstance(self.player, TimedPlayer):
+                self._unregister_playback_hotkeys()
+                self._register_playback_hotkeys()
         core.save_cfg()
         self.midi_status.set_message("Settings saved.", "success")
 
@@ -2856,6 +3423,7 @@ class App(QMainWindow):
         if not self.hotkeys_enabled:
             return False
         try:
+            input_backend.unregister_hotkey("toggle")
             input_backend.register_hotkey(CFG.toggle or "f4", int(self.winId()), self._emit_hotkey_trigger)
             self.hotkey_registered = True
             return True
@@ -2871,9 +3439,52 @@ class App(QMainWindow):
     def _unregister_hotkey(self) -> None:
         input_backend.unregister_hotkey()
         self.hotkey_registered = False
+        self.playback_hotkeys_registered.clear()
 
     def _emit_hotkey_trigger(self) -> None:
         self.hotkey_bridge.triggered.emit()
+
+    def _register_playback_hotkeys(self) -> bool:
+        if not self.hotkeys_enabled or self.playback_hotkeys_registered:
+            return bool(self.playback_hotkeys_registered)
+        bindings = {
+            "speed_up": str(getattr(CFG, "speed_up_hotkey", "up") or "up"),
+            "speed_down": str(getattr(CFG, "speed_down_hotkey", "down") or "down"),
+            "skip_next": str(getattr(CFG, "skip_next_hotkey", "right") or "right"),
+        }
+        alternate = app_path(getattr(CFG, "quick_switch_song", None))
+        if alternate and alternate.exists():
+            bindings["quick_switch"] = str(getattr(CFG, "quick_switch_hotkey", "f1") or "f1")
+        try:
+            input_backend.validate_hotkey_bindings({"toggle": CFG.toggle or "f4", **bindings})
+            for action, expression in bindings.items():
+                input_backend.register_named_hotkey(
+                    action,
+                    expression,
+                    int(self.winId()),
+                    lambda selected=action: self.playback_hotkey_bridge.triggered.emit(selected),
+                )
+                self.playback_hotkeys_registered.add(action)
+            return True
+        except Exception as exc:
+            self._unregister_playback_hotkeys()
+            self.playback.set_state(f"Playback shortcuts disabled: {exc}")
+            return False
+
+    def _unregister_playback_hotkeys(self) -> None:
+        for action in tuple(self.playback_hotkeys_registered):
+            input_backend.unregister_hotkey(action)
+        self.playback_hotkeys_registered.clear()
+
+    def _handle_playback_hotkey(self, action: str) -> None:
+        if action == "speed_up":
+            self.adjust_playback_speed(0.05)
+        elif action == "speed_down":
+            self.adjust_playback_speed(-0.05)
+        elif action == "skip_next":
+            self.skip_to_next_note()
+        elif action == "quick_switch":
+            self._begin_quick_switch()
 
     def apply_common_settings(self) -> bool:
         try:
@@ -2883,9 +3494,19 @@ class App(QMainWindow):
             CFG.target_class = target.class_name if target else ""
             CFG.auto_pause = self.auto_pause_check.isChecked()
             CFG.toggle = self.hotkey_edit.text().strip() or "f4"
+            CFG.quick_switch_hotkey = self.quick_switch_hotkey_edit.text().strip() or "f1"
+            CFG.speed_up_hotkey = self.speed_up_hotkey_edit.text().strip() or "up"
+            CFG.speed_down_hotkey = self.speed_down_hotkey_edit.text().strip() or "down"
+            CFG.skip_next_hotkey = self.skip_next_hotkey_edit.text().strip() or "right"
             CFG.human = self.human_slider.value() / 100
             CFG.hold = self.hold_slider.value() / 100
-            input_backend.parse_hotkey(CFG.toggle)
+            input_backend.validate_hotkey_bindings({
+                "toggle": CFG.toggle,
+                "quick_switch": CFG.quick_switch_hotkey,
+                "speed_up": CFG.speed_up_hotkey,
+                "speed_down": CFG.speed_down_hotkey,
+                "skip_next": CFG.skip_next_hotkey,
+            })
         except Exception as exc:
             QMessageBox.warning(self, "Settings error", str(exc))
             return False
@@ -2903,16 +3524,203 @@ class App(QMainWindow):
         self.preferred_mode = "timed"
         start_at = max(0.0, min(self.pending_timed_start, self.timed_total_seconds or self.pending_timed_start))
         self.stop_player()
+        self._launch_timed_player(self.converted_path, start_at=start_at)
+
+    def _next_humanizer_seed(self) -> int:
+        if bool(getattr(CFG, "humanizer_repeat_performance", False)):
+            seed = int(getattr(CFG, "humanizer_seed", 1) or 1)
+            CFG.humanizer_seed = seed
+            return seed
+        return secrets.randbits(63)
+
+    def _launch_timed_player(
+        self,
+        path: Path,
+        *,
+        start_at: float,
+        seed: int | None = None,
+        speed: float | None = None,
+        profile: HumanizerProfile | None = None,
+        temporary: bool = False,
+    ) -> None:
+        song = load_timed_song(path)
+        self.timed_total_seconds = self._timed_song_total_seconds(song)
+        start_at = max(0.0, min(float(start_at), self.timed_total_seconds))
+        selected_speed = max(0.5, min(2.0, float(speed if speed is not None else getattr(CFG, "playback_speed", 1.0))))
+        CFG.playback_speed = selected_speed
+        selected_profile = profile or self._current_humanizer_profile()
+        selected_seed = int(seed if seed is not None else self._next_humanizer_seed())
+        self._active_humanizer_seed = selected_seed
         self.timed_mode = True
         self.total_tokens = self.done_tokens = 0
         self.current_timed_seconds = start_at
+        self.pending_timed_start = start_at
         self.playback.set_progress(start_at, self.timed_total_seconds)
-        song_title = self._timed_song_title(self.converted_path)
-        self.playback.title_label.setText(song_title)
-        self.player = TimedPlayer(self.converted_path, self.queue, start_at=start_at)
+        self.playback.set_speed(selected_speed)
+        title = self._timed_song_title(path)
+        self.playback.title_label.setText(title)
+        self.player = TimedPlayer(
+            path,
+            self.queue,
+            start_at=start_at,
+            speed=selected_speed,
+            humanizer_profile=selected_profile,
+            humanizer_seed=selected_seed,
+            auto_skip_silence=bool(getattr(CFG, "auto_skip_silence", False)),
+            auto_skip_threshold=float(getattr(CFG, "auto_skip_threshold", 3.0)),
+        )
         self.player.start()
+        self._register_playback_hotkeys()
         self.playback.set_playing(True)
-        self.midi_status.set_message(f"Starting playback: {song_title}", "success")
+        if temporary:
+            self.playback.set_state("Temporary song - release the switch key to return")
+        else:
+            self.midi_status.set_message(f"Starting playback: {title}", "success")
+
+    def _drain_player_queue(self) -> None:
+        try:
+            while True:
+                self.queue.get_nowait()
+        except Empty:
+            pass
+
+    def _stop_active_player(self, *, drain: bool = True) -> None:
+        player = self.player
+        self.player = None
+        if player:
+            player.stop()
+            if isinstance(player, TimedPlayer) and player.is_alive() and player is not threading.current_thread():
+                player.join(timeout=0.5)
+        self._release_keyboard_safely()
+        if drain:
+            self._drain_player_queue()
+
+    def _restart_timed_for_profile_change(self) -> None:
+        if self._loading_state or self._quick_switch_active or not isinstance(self.player, TimedPlayer):
+            return
+        path = self.player.song_path
+        position = self.player.current_position()
+        speed = self.player.speed()
+        seed = self._active_humanizer_seed
+        self._stop_active_player()
+        try:
+            self._launch_timed_player(path, start_at=position, seed=seed, speed=speed)
+            self.humanizer_status.set_message("Humanizer updated from the current song position.", "success")
+        except Exception as exc:
+            self.stop_player()
+            self.humanizer_status.set_message(f"Could not apply humanizer settings: {exc}", "error")
+
+    def set_playback_speed(self, speed: float) -> None:
+        selected = max(0.5, min(2.0, round(float(speed) / 0.05) * 0.05))
+        CFG.playback_speed = selected
+        self.playback.set_speed(selected)
+        if isinstance(self.player, TimedPlayer):
+            self.player.set_speed(selected)
+            self.playback.set_state(f"Playback speed: {selected:.2f}x")
+
+    def adjust_playback_speed(self, delta: float) -> None:
+        self.set_playback_speed(float(getattr(CFG, "playback_speed", 1.0)) + float(delta))
+
+    def skip_to_next_note(self) -> None:
+        if not isinstance(self.player, TimedPlayer):
+            return
+        target = self.player.skip_to_next_event()
+        if target is None:
+            self.playback.set_state("No later note in this song.")
+            return
+        self.current_timed_seconds = target
+        self.pending_timed_start = target
+        self.playback.set_progress(target, self.timed_total_seconds)
+        self.playback.set_state(f"Skipped to next note at {format_seconds(target)}")
+
+    def _begin_quick_switch(self) -> None:
+        if self._quick_switch_active or not isinstance(self.player, TimedPlayer):
+            return
+        alternate = app_path(getattr(CFG, "quick_switch_song", None))
+        if not alternate or not alternate.exists():
+            return
+        try:
+            load_timed_song(alternate)
+            if alternate.resolve() == self.player.song_path.resolve():
+                self.playback.set_state("The alternate song is already playing.")
+                return
+        except Exception as exc:
+            self.playback.set_state(f"Alternate song unavailable: {exc}")
+            return
+        target = self._selected_target_window()
+        if not self._target_window_is_live(target):
+            return
+
+        self._quick_switch_original = {
+            "path": self.player.song_path,
+            "position": self.player.current_position(),
+            "speed": self.player.speed(),
+            "seed": self._active_humanizer_seed,
+            "profile": self.player.humanizer_profile,
+        }
+        self._quick_switch_active = True
+        self._stop_active_player()
+        try:
+            self._launch_timed_player(
+                alternate,
+                start_at=0.0,
+                speed=float(self._quick_switch_original["speed"]),
+                temporary=True,
+            )
+            self.quick_switch_release_timer.start()
+        except Exception as exc:
+            self._quick_switch_active = False
+            original = self._quick_switch_original
+            self._quick_switch_original = None
+            if original:
+                self._launch_timed_player(
+                    Path(original["path"]),
+                    start_at=float(original["position"]),
+                    speed=float(original["speed"]),
+                    seed=int(original["seed"]),
+                    profile=original["profile"],
+                )
+            self.playback.set_state(f"Could not start alternate song: {exc}")
+
+    def _check_quick_switch_release(self) -> None:
+        if not self._quick_switch_active:
+            self.quick_switch_release_timer.stop()
+            return
+        try:
+            held = input_backend.is_hotkey_down(str(getattr(CFG, "quick_switch_hotkey", "f1") or "f1"))
+        except Exception:
+            held = False
+        if not held:
+            self._end_quick_switch()
+
+    def _end_quick_switch(self) -> None:
+        if not self._quick_switch_active:
+            return
+        self.quick_switch_release_timer.stop()
+        original = self._quick_switch_original
+        self._quick_switch_active = False
+        self._quick_switch_original = None
+        self._stop_active_player()
+        if not original:
+            self.stop_player()
+            return
+        path = Path(original["path"])
+        if not path.exists():
+            self.stop_player()
+            self.playback.set_state("The original song is no longer available.")
+            return
+        try:
+            self._launch_timed_player(
+                path,
+                start_at=float(original["position"]),
+                speed=float(original["speed"]),
+                seed=int(original["seed"]),
+                profile=original["profile"],
+            )
+            self.playback.set_state("Original song resumed.")
+        except Exception as exc:
+            self.stop_player()
+            self.playback.set_state(f"Could not resume original song: {exc}")
 
     def seek_playback(self, ratio: float) -> None:
         if self.current_page_key == "sheets" or (self.player and not isinstance(self.player, TimedPlayer)):
@@ -2938,6 +3746,9 @@ class App(QMainWindow):
             self.midi_status.set_message(f"Start point set to {format_seconds(target)}.", "info")
 
     def toggle_playback(self) -> None:
+        if self._quick_switch_active:
+            self.stop_player()
+            return
         if self.player:
             if self.preferred_mode == "timed" and not self._is_player_for_timed_song(self.converted_path):
                 self.stop_player()
@@ -2951,10 +3762,12 @@ class App(QMainWindow):
             self.play_converted()
 
     def stop_player(self) -> None:
-        if self.player:
-            self.player.stop()
-            self.player = None
-        self._release_keyboard_safely()
+        if hasattr(self, "quick_switch_release_timer"):
+            self.quick_switch_release_timer.stop()
+        self._quick_switch_active = False
+        self._quick_switch_original = None
+        self._stop_active_player()
+        self._unregister_playback_hotkeys()
         self.playback.set_idle()
 
     def _release_keyboard_safely(self) -> None:
@@ -2992,6 +3805,11 @@ class App(QMainWindow):
                     self.playback.set_state(str(data[0]))
                 elif tag == "done":
                     completed = bool(data[0]) if data else True
+                    if self._quick_switch_active:
+                        self._stop_active_player(drain=False)
+                        self.playback.set_idle()
+                        self.playback.set_state("Temporary song finished - release the switch key to return")
+                        continue
                     if self.timed_mode and completed:
                         self.current_timed_seconds = self.timed_total_seconds
                         self.pending_timed_start = 0.0
@@ -3031,6 +3849,20 @@ class App(QMainWindow):
             return False
 
         event_type = event.type()
+        if event_type == QEvent.Type.Wheel and hasattr(self, "pages"):
+            settings_scroller = self.pages.get("settings")
+            control = obj
+            while control is not None and control is not settings_scroller:
+                if isinstance(control, (QComboBox, QSpinBox, QDoubleSpinBox, QSlider)):
+                    if settings_scroller is not None and settings_scroller.isAncestorOf(control):
+                        pixel_delta = event.pixelDelta().y()
+                        scroll_delta = pixel_delta if pixel_delta else int(event.angleDelta().y() / 120 * 60)
+                        bar = settings_scroller.verticalScrollBar()
+                        bar.setValue(bar.value() - scroll_delta)
+                        event.accept()
+                        return True
+                    break
+                control = control.parentWidget()
         if event_type == event.Type.MouseButtonPress and event.button() == Qt.LeftButton:
             edges = self._resize_edges_at(event.globalPosition().toPoint())
             if edges:

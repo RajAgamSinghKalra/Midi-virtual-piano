@@ -6,7 +6,7 @@ import re
 
 from bs4 import BeautifulSoup
 
-from .base import MidiSearchResult, MidiSourceProvider
+from .base import ManualDownloadRequired, MidiSearchResult, MidiSourceProvider
 
 
 class HamieNetProvider(MidiSourceProvider):
@@ -16,6 +16,22 @@ class HamieNetProvider(MidiSourceProvider):
     known_pages = {
         "rush e": ("Rush E", "https://www.hamienet.com/midi49271_Rush-E.html"),
     }
+
+    def _invalid_download_error(self, response, preview: bytes) -> Exception:
+        text = preview.decode("utf-8", errors="ignore").casefold()
+        if "used up your credits" in text or "reset your credit" in text:
+            return ManualDownloadRequired(
+                "HamieNET's download credit limit has been reached. Use HamieNET's credit-reset page if the site says you are eligible, then retry the import.",
+                action_url=self._validated_action_url(str(getattr(response, "url", "") or "")),
+                action_label="Reset HamieNET credits",
+            )
+        if "login" in text and "register" in text:
+            return ManualDownloadRequired(
+                "HamieNET requires a browser session for this download. Open the result in your browser, download it normally, then import the .mid file from the MIDI page.",
+                action_url=self._validated_action_url(str(getattr(response, "url", "") or "")),
+                action_label="Open HamieNET",
+            )
+        return super()._invalid_download_error(response, preview)
 
     @staticmethod
     def _length_seconds(value: str) -> int | None:
