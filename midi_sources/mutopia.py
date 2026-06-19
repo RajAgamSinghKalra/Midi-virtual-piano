@@ -17,6 +17,7 @@ class MutopiaProvider(MidiSourceProvider):
         url = f"{self.base_url}/cgibin/make-table.cgi?searchingfor={quote_plus(query)}"
         response = self._get(url)
         response.raise_for_status()
+        response.encoding = "utf-8"
         soup = BeautifulSoup(response.text, "html.parser")
         results: list[MidiSearchResult] = []
         seen: set[str] = set()
@@ -28,11 +29,13 @@ class MutopiaProvider(MidiSourceProvider):
             if midi_url in seen:
                 continue
             seen.add(midi_url)
-            row_text = self._clean_title(link.find_parent().get_text(" ") if link.find_parent() else link.get_text(" "))
-            if not self._is_relevant(query, row_text, midi_url):
+            result_table = link.find_parent("table", class_="result-table")
+            piece_text = self._clean_title(result_table.get_text(" ") if result_table else link.parent.get_text(" "))
+            title = piece_text.split("Download:", 1)[0].strip() or Path(href).stem
+            if not self._is_relevant(query, title, midi_url):
                 continue
             results.append(MidiSearchResult(
-                title=row_text or Path(href).stem,
+                title=title,
                 source=self.name,
                 url=midi_url,
                 file_type="midi",
@@ -41,7 +44,7 @@ class MutopiaProvider(MidiSourceProvider):
             ))
             if len(results) >= 20:
                 break
-        return results
+        return sorted(results, key=lambda result: self._rank_key(query, result), reverse=True)
 
     def download(self, result: MidiSearchResult, output_dir: str | Path) -> Path:
         return self._download_url(result.url, result.title, output_dir)

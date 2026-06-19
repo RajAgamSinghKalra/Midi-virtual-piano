@@ -62,6 +62,8 @@ if sys.platform == "win32":
     user32.RegisterHotKey.restype = wintypes.BOOL
     user32.UnregisterHotKey.argtypes = (wintypes.HWND, ctypes.c_int)
     user32.UnregisterHotKey.restype = wintypes.BOOL
+    user32.GetAsyncKeyState.argtypes = (ctypes.c_int,)
+    user32.GetAsyncKeyState.restype = ctypes.c_short
 else:
     user32 = None
 
@@ -93,6 +95,20 @@ NAMED_VK = {
     "right": 0x27,
     "down": 0x28,
     "delete": 0x2E,
+    "numpad0": 0x60,
+    "numpad1": 0x61,
+    "numpad2": 0x62,
+    "numpad3": 0x63,
+    "numpad4": 0x64,
+    "numpad5": 0x65,
+    "numpad6": 0x66,
+    "numpad7": 0x67,
+    "numpad8": 0x68,
+    "numpad9": 0x69,
+    "numpad_add": 0x6B,
+    "numpad_plus": 0x6B,
+    "numpad_subtract": 0x6D,
+    "numpad_minus": 0x6D,
 }
 NAMED_VK.update({f"f{i}": 0x70 + i - 1 for i in range(1, 25)})
 
@@ -166,10 +182,8 @@ class KeyboardBackend:
     def __init__(self) -> None:
         self._lock = threading.RLock()
         self._active_scans: set[int] = set()
-        self._hotkey_hwnd: int | None = None
-        self._hotkey_id = HOTKEY_ID
-        self._hotkey_spec: HotkeySpec | None = None
-        self.hotkey_callback = None
+        self._hotkeys: dict[int, tuple[str, int, HotkeySpec, object]] = {}
+        self._hotkey_ids_by_name: dict[str, int] = {}
 
     def _ensure_windows(self) -> None:
         if sys.platform != "win32" or user32 is None:
@@ -219,38 +233,64 @@ class KeyboardBackend:
                     self._active_scans.discard(scan)
             self._send_scan(_vk_scan_code(VK_SHIFT), True)
 
-    def register_hotkey(self, expression: str, hwnd: int, callback=None) -> HotkeySpec:
+    def register_named_hotkey(self, name: str, expression: str, hwnd: int, callback=None) -> HotkeySpec:
         self._ensure_windows()
         if not hwnd:
             raise InputBackendError("A live window handle is required to register the hotkey.")
+        action = str(name or "").strip()
+        if not action:
+            raise InputBackendError("A hotkey action name is required.")
         spec = parse_hotkey(expression)
         with self._lock:
-            self.unregister_hotkey()
-            ok = user32.RegisterHotKey(wintypes.HWND(hwnd), self._hotkey_id, spec.modifiers, spec.vk)
+            self.unregister_hotkey(action)
+            used_specs = {(item[2].modifiers, item[2].vk): item[0] for item in self._hotkeys.values()}
+            conflict = used_specs.get((spec.modifiers, spec.vk))
+            if conflict:
+                raise InputBackendError(f"Hotkey {expression!r} is already assigned to {conflict!r}.")
+            hotkey_id = HOTKEY_ID
+            while hotkey_id in self._hotkeys:
+                hotkey_id += 1
+            ok = user32.RegisterHotKey(wintypes.HWND(hwnd), hotkey_id, spec.modifiers, spec.vk)
             if not ok:
                 _raise_last_error(f"RegisterHotKey({expression!r})")
-            self._hotkey_hwnd = int(hwnd)
-            self._hotkey_spec = spec
-            self.hotkey_callback = callback
+            self._hotkeys[hotkey_id] = (action, int(hwnd), spec, callback)
+            self._hotkey_ids_by_name[action] = hotkey_id
         return spec
 
-    def unregister_hotkey(self) -> None:
+    def register_hotkey(self, expression: str, hwnd: int, callback=None) -> HotkeySpec:
+        return self.register_named_hotkey("toggle", expression, hwnd, callback)
+
+    def unregister_hotkey(self, name: str | None = None) -> None:
         if sys.platform != "win32" or user32 is None:
             return
         with self._lock:
-            if self._hotkey_hwnd:
-                user32.UnregisterHotKey(wintypes.HWND(self._hotkey_hwnd), self._hotkey_id)
-            self._hotkey_hwnd = None
-            self._hotkey_spec = None
-            self.hotkey_callback = None
+            if name is None:
+                hotkey_ids = list(self._hotkeys)
+            else:
+                hotkey_id = self._hotkey_ids_by_name.get(str(name))
+                hotkey_ids = [hotkey_id] if hotkey_id is not None else []
+            for hotkey_id in hotkey_ids:
+                action, hwnd, _spec, _callback = self._hotkeys.pop(hotkey_id)
+                user32.UnregisterHotKey(wintypes.HWND(hwnd), hotkey_id)
+                self._hotkey_ids_by_name.pop(action, None)
 
     def dispatch_hotkey(self, hotkey_id: int) -> bool:
-        if int(hotkey_id) != self._hotkey_id:
+        item = self._hotkeys.get(int(hotkey_id))
+        if item is None:
             return False
-        callback = self.hotkey_callback
+        callback = item[3]
         if callback:
             callback()
         return True
+
+    def is_hotkey_down(self, expression: str | HotkeySpec) -> bool:
+        self._ensure_windows()
+        spec = expression if isinstance(expression, HotkeySpec) else parse_hotkey(expression)
+        return bool(int(user32.GetAsyncKeyState(int(spec.vk))) & 0x8000)
+
+    def registered_hotkeys(self) -> dict[str, HotkeySpec]:
+        with self._lock:
+            return {item[0]: item[2] for item in self._hotkeys.values()}
 
 
 _backend: KeyboardBackend | None = None
@@ -280,10 +320,33 @@ def register_hotkey(expression: str, hwnd: int, callback=None) -> HotkeySpec:
     return get_backend().register_hotkey(expression, hwnd, callback)
 
 
-def unregister_hotkey() -> None:
+def register_named_hotkey(name: str, expression: str, hwnd: int, callback=None) -> HotkeySpec:
+    return get_backend().register_named_hotkey(name, expression, hwnd, callback)
+
+
+def unregister_hotkey(name: str | None = None) -> None:
     if _backend is not None:
-        _backend.unregister_hotkey()
+        _backend.unregister_hotkey(name)
 
 
 def dispatch_hotkey(hotkey_id: int) -> bool:
     return _backend.dispatch_hotkey(hotkey_id) if _backend is not None else False
+
+
+def is_hotkey_down(expression: str | HotkeySpec) -> bool:
+    return get_backend().is_hotkey_down(expression)
+
+
+def validate_hotkey_bindings(bindings: dict[str, str]) -> dict[str, HotkeySpec]:
+    parsed: dict[str, HotkeySpec] = {}
+    used: dict[tuple[int, int], str] = {}
+    for name, expression in bindings.items():
+        spec = parse_hotkey(expression)
+        signature = (spec.modifiers, spec.vk)
+        if signature in used:
+            raise InputBackendError(
+                f"Hotkey {expression!r} is assigned to both {used[signature]!r} and {name!r}."
+            )
+        used[signature] = name
+        parsed[name] = spec
+    return parsed

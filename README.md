@@ -53,7 +53,7 @@ MIDI file
 
 Use the `MIDI` page:
 
-1. Click `Search Internet` to find and import a MIDI, or click `Open Saved Songs` to pick a song already converted into the library.
+1. Click `Search Internet`, `Import MIDI File`, or `Open Saved Songs` to choose a song.
 2. For newly imported MIDI files, pick a conversion preset: `Balanced`, `Melody`, `Full`, or `Custom`.
 3. Click `Convert`.
 4. Use the bottom playback bar to `Play`, pause, stop, or seek.
@@ -70,7 +70,22 @@ Use `Save Song` in the bottom playback bar to save a renamed library copy of the
 
 Bundled/example songs are protected from deletion. Copy one to `My Library` before renaming or deleting it. If the app finds old app-folder songs outside your configured save folder, the Library page shows a non-popup banner with a `Copy All To Library` action.
 
-The bottom playback bar stays visible across pages and shows the current song, source/status text, play/pause/stop controls, progress, elapsed time, and `Save Song`.
+The bottom playback bar stays visible across pages and shows the current song, source/status text, play/pause/stop controls, humanizer state, playback speed, progress, elapsed time, and `Save Song`.
+
+## MIDI Humanizer And Playback Speed
+
+The `Humanizer` page adds playback-only variation to converted MIDI songs. It never edits the converted JSON. The master intensity controls bounded timing, hold, chord-spread, phrase-drift, and optional adjacent-key mistakes; each effect can be disabled independently. Lower values are intentionally subtle, while the upper end rises sharply and `100%` is deliberately chaotic and barely recognizable. Humanization is off by default.
+
+Use `Subtle`, `Natural`, or `Loose` as starting points, or use `Custom`. `Repeat the same performance` keeps one random seed so the same variation is reproduced after seeking or restarting. Without it, each Play creates a new performance.
+
+The footer speed control ranges from `0.50x` to `2.00x` and changes speed without restarting or jumping. During active MIDI playback:
+
+- `Up Arrow` increases speed by 5%.
+- `Down Arrow` decreases speed by 5%.
+- `Right Arrow` skips to the next timed event.
+- Holding `F1` temporarily plays the selected alternate saved song; releasing it resumes the original song at the captured position.
+
+These shortcuts are remappable under `Settings > Playback`. Arrow and alternate-song shortcuts are registered only while a timed MIDI song is active. Automatic skipping for long silent gaps is available on the Humanizer page and is disabled by default.
 
 ## Timestamped JSON Format
 
@@ -198,7 +213,7 @@ Settings are saved in stable user data for packaged builds:
 %LOCALAPPDATA%\Midi-virtual-piano\vp_autoplayer.json
 ```
 
-When running from source, settings stay in the project folder for development. The app remembers the target window, auto-pause, hotkey, always-on-top setting, selected theme, mapping, conversion defaults, enabled providers, Search filters/query/sort, Library filters/sort, favorite songs, configured saved-songs folder, and last window geometry.
+When running from source, settings stay in the project folder for development. The app remembers the target window, playback and alternate-song shortcuts, auto-pause, humanizer profile, playback speed, always-on-top setting, selected theme, mapping, conversion defaults, enabled providers, Search filters/query/sort, Library filters/sort, favorite songs, configured saved-songs folder, and last window geometry.
 
 The repository includes `vp_autoplayer.example.json` for reference. A real `vp_autoplayer.json` is local runtime state and should not be committed.
 

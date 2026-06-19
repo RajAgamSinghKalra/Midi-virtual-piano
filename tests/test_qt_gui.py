@@ -10,14 +10,19 @@ from unittest.mock import patch
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 os.environ.setdefault("VP_AUTOPLAYER_DISABLE_HOTKEYS", "1")
+os.environ.setdefault("VP_AUTOPLAYER_DATA_DIR", tempfile.mkdtemp(prefix="midi-virtual-piano-qt-tests-"))
 
 try:
-    from PySide6.QtCore import QPoint, QRect, Qt
+    from PySide6.QtCore import QEvent, QPoint, QRect, Qt
     from PySide6.QtWidgets import QApplication, QAbstractItemView, QHeaderView
 except Exception as exc:  # pragma: no cover - dependency skip
     raise unittest.SkipTest(f"PySide6 is not installed: {exc}")
 
 import gui
+
+_QT_TEST_DATA_DIR = Path(os.environ["VP_AUTOPLAYER_DATA_DIR"])
+gui.core.USER_DATA_DIR = _QT_TEST_DATA_DIR
+gui.core.DATA_FILE = _QT_TEST_DATA_DIR / "vp_autoplayer.json"
 
 
 class FakeSearchProvider:
@@ -86,11 +91,31 @@ class QtGuiSmokeTests(unittest.TestCase):
         gui.CFG.search_sort_column = -1
         gui.CFG.search_sort_desc = False
         gui.CFG.search_column_widths = []
+        gui.CFG.enabled_providers = []
+        gui.CFG.enabled_providers_configured = False
         gui.CFG.library_sort = "favorite_title"
         gui.CFG.library_favorites_only = False
         gui.CFG.library_column_widths = []
         gui.CFG.dismissed_legacy_library_notice = False
         gui.CFG.song_library_folder = None
+        gui.CFG.humanizer_enabled = False
+        gui.CFG.humanizer_preset = "natural"
+        gui.CFG.humanizer_intensity = 35
+        gui.CFG.humanizer_timing = True
+        gui.CFG.humanizer_hold = True
+        gui.CFG.humanizer_chord_spread = True
+        gui.CFG.humanizer_phrase_drift = True
+        gui.CFG.humanizer_wrong_notes = True
+        gui.CFG.humanizer_repeat_performance = False
+        gui.CFG.humanizer_seed = 1
+        gui.CFG.playback_speed = 1.0
+        gui.CFG.quick_switch_song = None
+        gui.CFG.quick_switch_hotkey = "f1"
+        gui.CFG.speed_up_hotkey = "up"
+        gui.CFG.speed_down_hotkey = "down"
+        gui.CFG.skip_next_hotkey = "right"
+        gui.CFG.auto_skip_silence = False
+        gui.CFG.auto_skip_threshold = 3.0
         self.window = gui.App(start_hotkeys=False, persist_on_close=False)
 
     def tearDown(self):
@@ -145,9 +170,170 @@ class QtGuiSmokeTests(unittest.TestCase):
         release_all.assert_called_once()
 
     def test_sidebar_pages_exist(self):
-        self.assertEqual(set(self.window.page_keys), {"midi", "search", "library", "sheets", "settings"})
+        self.assertEqual(set(self.window.page_keys), {"midi", "humanizer", "search", "library", "sheets", "settings"})
         for key in self.window.page_keys:
             self.assertIn(key, self.window.pages)
+
+    def test_humanizer_page_and_footer_controls_exist(self):
+        self.assertIn("humanizer", self.window.pages)
+        self.assertFalse(self.window.humanizer_enable_check.isChecked())
+        self.assertEqual(self.window.humanizer_intensity_slider.value(), 35)
+        self.assertEqual(self.window.humanizer_intensity_slider.singleStep(), 1)
+        self.assertEqual(self.window.humanizer_intensity_slider.pageStep(), 5)
+        self.assertEqual(self.window.humanizer_intensity_slider.tickInterval(), 5)
+        self.assertEqual(self.window.playback.speed_slider.value(), 100)
+        self.assertFalse(self.window.playback.humanizer_check.isChecked())
+
+    def test_humanizer_intensity_accepts_five_percent_values(self):
+        with patch("gui.core.save_cfg"):
+            self.window.humanizer_intensity_slider.setValue(75)
+
+        self.assertEqual(self.window.humanizer_intensity_slider.value(), 75)
+        self.assertEqual(gui.CFG.humanizer_intensity, 75)
+        self.assertEqual(self.window.humanizer_intensity_value.text(), "75%")
+
+    def test_footer_speed_updates_active_timed_player(self):
+        class FakeTimed:
+            def __init__(self):
+                self.values = []
+
+            def set_speed(self, value):
+                self.values.append(value)
+
+        fake = FakeTimed()
+        with patch("gui.TimedPlayer", FakeTimed):
+            self.window.player = fake
+            self.window.set_playback_speed(1.35)
+        self.assertEqual(gui.CFG.playback_speed, 1.35)
+        self.assertEqual(self.window.playback.speed_button.text(), "1.35x")
+        self.assertEqual(fake.values, [1.35])
+        self.window.player = None
+
+    def test_humanizer_controls_update_config_and_footer(self):
+        with patch("gui.core.save_cfg"):
+            self.window.humanizer_enable_check.setChecked(True)
+            self.window.humanizer_intensity_slider.setValue(62)
+            self.window.humanizer_wrong_check.setChecked(False)
+        self.assertTrue(gui.CFG.humanizer_enabled)
+        self.assertEqual(gui.CFG.humanizer_intensity, 62)
+        self.assertFalse(gui.CFG.humanizer_wrong_notes)
+        self.assertTrue(self.window.playback.humanizer_check.isChecked())
+
+    def test_settings_wheel_events_scroll_without_changing_controls(self):
+        class WheelEvent:
+            def __init__(self):
+                self.accepted = False
+
+            def type(self):
+                return QEvent.Type.Wheel
+
+            def pixelDelta(self):
+                return QPoint(0, 0)
+
+            def angleDelta(self):
+                return QPoint(0, -120)
+
+            def accept(self):
+                self.accepted = True
+
+        control = self.window.default_max_keys_spin
+        original = control.value()
+        event = WheelEvent()
+        self.assertTrue(self.window.eventFilter(control, event))
+        self.assertTrue(event.accepted)
+        self.assertEqual(control.value(), original)
+
+    def test_provider_selection_is_saved_immediately_and_all_disabled_is_preserved(self):
+        first_name, first_check = next(iter(self.window.provider_checks.items()))
+        self.window.persist_on_close = True
+        try:
+            with patch("gui.core.save_cfg") as save_cfg:
+                first_check.setChecked(False)
+        finally:
+            self.window.persist_on_close = False
+        self.assertTrue(gui.CFG.enabled_providers_configured)
+        self.assertNotIn(first_name, gui.CFG.enabled_providers)
+        save_cfg.assert_called_once()
+
+        for check in self.window.provider_checks.values():
+            check.blockSignals(True)
+            check.setChecked(False)
+            check.blockSignals(False)
+        self.window.provider_selection_changed()
+        self.assertEqual(gui.CFG.enabled_providers, [])
+        self.assertEqual(self.window._active_providers(), [])
+
+    def test_missing_alternate_song_is_cleared_without_popup(self):
+        self.window.close()
+        gui.CFG.quick_switch_song = Path(tempfile.gettempdir()) / "missing-alternate.json"
+        self.window = gui.App(start_hotkeys=False, persist_on_close=False)
+        self.assertIsNone(gui.CFG.quick_switch_song)
+        self.assertEqual(self.window.quick_switch_song_label.text(), "No alternate song selected")
+
+    def test_quick_switch_restores_original_song_and_position(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        original = Path(tmp.name) / "original.json"
+        alternate = Path(tmp.name) / "alternate.json"
+        for path, title in ((original, "Original"), (alternate, "Alternate")):
+            path.write_text(json.dumps({
+                "schema_version": 1,
+                "title": title,
+                "events": [{"time": 0.0, "keys": ["a"], "duration": 0.1}, {"time": 30.0, "keys": ["s"], "duration": 0.1}],
+            }), encoding="utf-8")
+
+        launches = []
+
+        class FakeTimedPlayer:
+            def __init__(self, song_path, queue, start_at=0.0, speed=1.0, humanizer_profile=None, humanizer_seed=0, **_kwargs):
+                self.song_path = Path(song_path)
+                self.start_at = start_at
+                self._speed = speed
+                self.humanizer_profile = humanizer_profile
+                self.humanizer_seed = humanizer_seed
+                self.resume_evt = type("Resume", (), {"is_set": lambda self: True})()
+                self._alive = False
+
+            def start(self):
+                self._alive = True
+                launches.append((self.song_path, self.start_at))
+
+            def stop(self):
+                self._alive = False
+
+            def is_alive(self):
+                return self._alive
+
+            def join(self, timeout=None):
+                self._alive = False
+
+            def current_position(self):
+                return 12.5
+
+            def speed(self):
+                return self._speed
+
+        target = gui.TargetWindow(12345, "Roblox", "Window")
+        self.window.live_windows = [target]
+        self.window.target_combo.addItem("Roblox", target)
+        self.window.target_combo.setCurrentText("Roblox")
+        gui.CFG.quick_switch_song = alternate
+        with patch("gui.TimedPlayer", FakeTimedPlayer), \
+             patch("gui.core.release_all"), \
+             patch("gui.core.win32gui.IsWindow", return_value=True), \
+             patch("gui.core.win32gui.GetWindowText", return_value="Roblox"):
+            self.window.player = FakeTimedPlayer(original, self.window.queue, humanizer_profile=gui.HumanizerProfile())
+            self.window.player.start()
+            self.window._begin_quick_switch()
+            self.assertTrue(self.window._quick_switch_active)
+            self.assertEqual(self.window.player.song_path, alternate)
+            self.window._end_quick_switch()
+            self.assertFalse(self.window._quick_switch_active)
+            self.assertEqual(self.window.player.song_path, original)
+            self.assertEqual(self.window.player.start_at, 12.5)
+            self.window.player = None
+
+        self.assertEqual(launches[-2:], [(alternate, 0.0), (original, 12.5)])
 
     def test_window_uses_packaged_piano_icon(self):
         self.assertFalse(gui.app_icon().isNull())
@@ -280,13 +466,39 @@ class QtGuiSmokeTests(unittest.TestCase):
         self.window._update_midi_labels()
         self.assertFalse(self.window.playback.save_button.isEnabled())
 
-    def test_midi_choose_song_has_search_and_saved_dropdown(self):
+    def test_midi_choose_song_has_search_import_and_saved_dropdown(self):
         self.assertEqual(self.window.search_online_button.text(), "Search Internet")
+        self.assertEqual(self.window.import_midi_button.text(), "Import MIDI File")
         self.assertEqual(self.window.open_saved_song_button.text(), "Open Saved Songs")
         self.assertFalse(hasattr(self.window, "saved_song_combo"))
         self.assertFalse(hasattr(self.window, "saved_song_star_button"))
-        self.assertFalse(hasattr(self.window, "import_midi_button"))
         self.assertFalse(hasattr(self.window, "open_converted_button"))
+
+    def test_local_midi_import_copies_file_and_clears_stale_converted_song(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            gui.CFG.song_library_folder = root / "library"
+            source = root / "downloaded.mid"
+            source.write_bytes(b"MThd\x00\x00\x00\x06\x00\x00\x00\x01\x00`MTrk\x00\x00\x00\x04\x00\xff/\x00")
+            stale = root / "stale.json"
+            stale.write_text(json.dumps({
+                "schema_version": 1,
+                "title": "Old Song",
+                "events": [{"time": 0.0, "keys": ["a"], "duration": 0.1}],
+            }), encoding="utf-8")
+            self.window.converted_path = stale
+            gui.CFG.converted_song = stale
+
+            with patch("gui.QFileDialog.getOpenFileName", return_value=(str(source), "MIDI files (*.mid *.midi)")):
+                self.window.import_local_midi()
+
+            self.assertIsNotNone(self.window.midi_path)
+            self.assertEqual(self.window.midi_path.name, "downloaded.mid")
+            self.assertEqual(self.window.midi_path.parent, gui.core.imported_songs_dir())
+            self.assertTrue(self.window.midi_path.exists())
+            self.assertIsNone(self.window.converted_path)
+            self.assertIsNone(gui.CFG.converted_song)
+            self.assertIn("downloaded.mid", self.window.midi_file_label.text())
 
     def test_midi_page_uses_footer_for_play_and_save(self):
         self.assertFalse(hasattr(self.window, "play_converted_button"))
@@ -411,7 +623,7 @@ class QtGuiSmokeTests(unittest.TestCase):
         started_paths: list[Path] = []
 
         class FakeTimedPlayer:
-            def __init__(self, song_path, queue, start_at=0.0):
+            def __init__(self, song_path, queue, start_at=0.0, **_kwargs):
                 self.song_path = Path(song_path)
                 self.resume_evt = type("Resume", (), {"is_set": lambda self: True})()
 
@@ -501,6 +713,22 @@ class QtGuiSmokeTests(unittest.TestCase):
         first_favorite = self.window.library_table.item(0, 0).text()
         self.assertEqual(first_favorite, "⭐")
         self.assertIn("aa test favorite", first_title)
+
+    def test_library_search_filters_cached_metadata_without_rescanning_files(self):
+        folder = gui.core.converted_songs_dir()
+        path = folder / "cache_search_test.json"
+        path.write_text(json.dumps({
+            "schema_version": 1,
+            "title": "Unique Cached Search Title",
+            "events": [{"time": 0.0, "keys": ["a"], "duration": 0.1}],
+        }), encoding="utf-8")
+        self.addCleanup(lambda: path.unlink(missing_ok=True))
+        self.window.refresh_library()
+
+        with patch.object(self.window, "_library_songs", side_effect=AssertionError("filter triggered a disk rescan")):
+            self.window.library_filter.setText("Unique Cached Search")
+            self.assertTrue(self.wait_until(lambda: self.window.library_table.rowCount() == 1))
+        self.assertIn("Unique Cached Search Title", self.window.library_table.item(0, 1).text())
 
     def test_saved_song_picker_shows_favorites_first_and_distinguishes_duplicate_titles(self):
         folder = gui.core.APP_DIR / "songs" / "converted"
@@ -897,6 +1125,79 @@ class QtGuiSmokeTests(unittest.TestCase):
         self.assertIsNotNone(self.window.converted_path)
         self.assertTrue(self.window.converted_path.exists())
         self.assertTrue(self.window.convert_button.isEnabled())
+
+    def test_manual_download_fallback_is_inline_and_opens_provider_page(self):
+        class ManualProvider(FakeDownloadProvider):
+            def download(self, result, output_dir):
+                raise gui.ManualDownloadRequired(
+                    "Provider credit limit reached.",
+                    action_url="https://example.com/reset",
+                    action_label="Reset provider credits",
+                )
+
+        provider = ManualProvider()
+        result = gui.MidiSearchResult(
+            "Manual Fallback",
+            provider.name,
+            "https://example.com/song-page",
+            import_mode="direct_download",
+        )
+        self.window.show_page("search")
+        self.window.import_or_open_result(result, provider)
+        self.assertTrue(self.wait_until(lambda: not self.window.download_running))
+
+        self.assertIn("Direct import unavailable", self.window.search_status.label.text())
+        self.assertFalse(self.window.search_status.action_label.isHidden())
+        self.assertIn("Reset provider credits", self.window.search_status.action_label.text())
+        with patch("gui.webbrowser.open") as open_browser:
+            self.window.search_status.action_label.linkActivated.emit("action")
+        open_browser.assert_called_once_with("https://example.com/reset")
+        self.assertFalse(self.window.search_status.action_label.isHidden())
+        self.assertIn("does not submit", self.window.search_status.label.text())
+
+    def test_non_actionable_download_error_clears_stale_link(self):
+        self.window.search_status.set_message(
+            "Previous error",
+            "error",
+            action_label="Open provider",
+            action_url="https://example.com/previous",
+        )
+        self.assertFalse(self.window.search_status.action_label.isHidden())
+
+        provider = FakeDownloadProvider(fail=True)
+        result = gui.MidiSearchResult(
+            "Failed Download",
+            provider.name,
+            "https://example.com/song-page",
+            import_mode="direct_download",
+        )
+        self.window.import_or_open_result(result, provider)
+        self.assertTrue(self.wait_until(lambda: not self.window.download_running))
+
+        self.assertTrue(self.window.search_status.action_label.isHidden())
+
+    def test_unsafe_manual_action_falls_back_to_valid_provider_page(self):
+        class ManualProvider(FakeDownloadProvider):
+            def download(self, result, output_dir):
+                raise gui.ManualDownloadRequired(
+                    "Manual action required.",
+                    action_url="http://attacker.example/reset",
+                    action_label="Unsafe action",
+                )
+
+        provider = ManualProvider()
+        result = gui.MidiSearchResult(
+            "Safe Result",
+            provider.name,
+            "https://example.com/song-page",
+            import_mode="direct_download",
+        )
+        self.window.import_or_open_result(result, provider)
+        self.assertTrue(self.wait_until(lambda: not self.window.download_running))
+
+        with patch("gui.webbrowser.open") as open_browser:
+            self.window.search_status.action_label.linkActivated.emit("action")
+        open_browser.assert_called_once_with(result.url)
 
     def test_library_favorites_only_filter_and_sort_are_persisted(self):
         tmp = tempfile.TemporaryDirectory()

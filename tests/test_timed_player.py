@@ -4,10 +4,28 @@ from queue import Queue
 import unittest
 from unittest.mock import patch
 
-from timed_player import TimedPlayer
+from timed_player import PlaybackClock, TimedPlayer
 
 
 class TimedPlayerSchedulerTests(unittest.TestCase):
+    def test_playback_clock_changes_speed_without_position_jump(self):
+        now = [10.0]
+        with patch("timed_player.time.monotonic", side_effect=lambda: now[0]):
+            clock = PlaybackClock(position=2.0, speed=1.0)
+            now[0] = 12.0
+            self.assertEqual(clock.position(), 4.0)
+            self.assertEqual(clock.set_speed(2.0), 2.0)
+            self.assertEqual(clock.position(), 4.0)
+            now[0] = 13.0
+            self.assertEqual(clock.position(), 6.0)
+
+    def test_skip_to_next_event_seeks_to_event_after_current_position(self):
+        player = TimedPlayer("unused.json", Queue(), start_at=1.2)
+        player._event_times = (0.0, 1.0, 2.5, 5.0)
+        target = player.skip_to_next_event()
+        self.assertEqual(target, 2.5)
+        self.assertEqual(player._consume_seek(), 2.5)
+
     def test_seek_request_is_clamped_and_consumed_once(self):
         player = TimedPlayer("unused.json", Queue())
         player.seek(-2)

@@ -157,6 +157,7 @@ class Config:
     ui_last_page: str = "midi"
     conversion_preset: str = "balanced"
     enabled_providers: List[str] = field(default_factory=list)
+    enabled_providers_configured: bool = False
     window_geometry: str = ""
     default_max_keys: int = 6
     default_hold_scale: float = 0.55
@@ -186,6 +187,24 @@ class Config:
     dismissed_legacy_library_fingerprint: str = ""
     song_library_folder: Path | None = None
     favorite_songs: List[str] = field(default_factory=list)
+    humanizer_enabled: bool = False
+    humanizer_preset: str = "natural"
+    humanizer_intensity: int = 35
+    humanizer_timing: bool = True
+    humanizer_hold: bool = True
+    humanizer_chord_spread: bool = True
+    humanizer_phrase_drift: bool = True
+    humanizer_wrong_notes: bool = True
+    humanizer_repeat_performance: bool = False
+    humanizer_seed: int = 1
+    playback_speed: float = 1.0
+    quick_switch_song: Path | None = None
+    quick_switch_hotkey: str = "f1"
+    speed_up_hotkey: str = "up"
+    speed_down_hotkey: str = "down"
+    skip_next_hotkey: str = "right"
+    auto_skip_silence: bool = False
+    auto_skip_threshold: float = 3.0
 
     def sec_per_tok(self) -> float:
         return 60 / (self.bpm * self.subdiv)
@@ -209,7 +228,7 @@ if settings_file.exists():
     try:
         raw = json.loads(settings_file.read_text("utf-8"))
         for k, v in raw.items():
-            setattr(CFG, k, _cfg_path(v) if k in ("folder", "sheet", "mapping_path", "converted_song", "song_library_folder") else v)
+            setattr(CFG, k, _cfg_path(v) if k in ("folder", "sheet", "mapping_path", "converted_song", "song_library_folder", "quick_switch_song") else v)
     except Exception as exc:
         print("⚠ settings load:", exc, file=sys.stderr)
 

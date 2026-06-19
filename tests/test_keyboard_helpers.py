@@ -30,6 +30,32 @@ class KeyboardHelperTests(unittest.TestCase):
         self.assertTrue(spec.modifiers & input_backend.MOD_NOREPEAT)
         self.assertEqual(spec.vk, input_backend.NAMED_VK["f4"])
 
+    def test_named_hotkeys_dispatch_independently(self):
+        backend = input_backend.KeyboardBackend()
+        calls = []
+        with patch.object(input_backend.user32, "RegisterHotKey", return_value=1), \
+             patch.object(input_backend.user32, "UnregisterHotKey", return_value=1):
+            backend.register_named_hotkey("up", "up", 123, lambda: calls.append("up"))
+            backend.register_named_hotkey("next", "right", 123, lambda: calls.append("next"))
+            ids = dict(backend._hotkey_ids_by_name)
+            self.assertTrue(backend.dispatch_hotkey(ids["up"]))
+            self.assertTrue(backend.dispatch_hotkey(ids["next"]))
+            backend.unregister_hotkey()
+        self.assertEqual(calls, ["up", "next"])
+
+    def test_duplicate_named_hotkeys_are_rejected(self):
+        backend = input_backend.KeyboardBackend()
+        with patch.object(input_backend.user32, "RegisterHotKey", return_value=1), \
+             patch.object(input_backend.user32, "UnregisterHotKey", return_value=1):
+            backend.register_named_hotkey("first", "right", 123)
+            with self.assertRaises(input_backend.InputBackendError):
+                backend.register_named_hotkey("second", "right", 123)
+            backend.unregister_hotkey()
+
+    def test_binding_validation_detects_conflicts(self):
+        with self.assertRaises(input_backend.InputBackendError):
+            input_backend.validate_hotkey_bindings({"one": "f1", "two": "f1"})
+
     def test_sendinput_structure_uses_native_windows_union_size(self):
         self.assertGreaterEqual(ctypes.sizeof(input_backend.INPUTUNION), ctypes.sizeof(input_backend.KEYBDINPUT))
         if input_backend.sys.platform == "win32" and ctypes.sizeof(ctypes.c_void_p) == 8:

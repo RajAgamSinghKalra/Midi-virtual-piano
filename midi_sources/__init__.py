@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from .base import MidiSearchResult, MidiSourceProvider
+from .base import ManualDownloadRequired, MidiSearchResult, MidiSourceProvider
 from .bitmidi import BitMidiProvider
 from .hamienet import HamieNetProvider
 from .midishow import MidiShowProvider
